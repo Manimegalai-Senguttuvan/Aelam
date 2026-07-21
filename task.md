@@ -1,0 +1,56 @@
+# Migration Tasks
+
+- [x] Initialize Backend (ASP.NET Core Web API)
+- [x] Database Schema and Models (Initial version)
+- [x] Implement Backend Auth Endpoints (Initial version)
+- [x] Implement Backend Auction & Bidding Endpoints (Initial version)
+- [x] Implement Real-Time Chat & Notifications (SignalR) (Initial version)
+- [x] Initialize Frontend (React + Vite)
+- [x] Copy custom logo asset
+- [x] Database Schema Updates (SMTP & Verification)
+  - [x] Add `IsVerified` to `User.cs`
+  - [x] Create `OtpCode.cs` model
+  - [x] Update `AelamDbContext.cs` with `OtpCodes` DbSet
+  - [x] Run migrations and update MySQL database
+- [x] Implement SMTP Service
+  - [x] Add SMTP credentials configuration
+  - [x] Implement `SmtpService.cs` sending OTP emails
+- [x] Implement Backend OTP Endpoints
+  - [x] Register: Generate and send OTP via SMTP
+  - [x] Implement `/api/auth/verify-otp` and `/api/auth/resend-otp`
+  - [x] Login: Enforce verification checks
+- [x] Implement Frontend Landing Page & UI Upgrades
+  - [x] Design marketing Landing Page with stats and trending items
+  - [x] Add show/hide password buttons using eye-icon state togglers
+  - [x] Build OTP Verification layout flow (redirects post-registration)
+  - [x] Build Live Bid activity stream sidebar on bidder terminal
+- [x] Chat Upgrades and Direct Message to Seller
+  - [x] Move "Message" button to left of "History" button on card footer
+  - [x] Resolve timezone conversion bug (added `SpecifyKind(..., DateTimeKind.Utc)` to `EndTime` / `CreatedAt`)
+  - [x] Integrate instant language translation system in chat center ( तमिल, हिन्दी, Spanish, French, English )
+  - [x] Showcase resolutions to the 5 critical pain points on the landing page
+- [x] Advanced System Integrations (Part 1)
+  - [x] Forget Password: Send new password to registered email instead of app display
+  - [x] Expiry emails: Notification emails to winner and seller when auction ends, and all users on new uploads
+  - [x] Voice transcription translation + Speech Synthesis playback (English, Tamil, Hindi, Spanish, French)
+  - [x] GPS locations: Coordinates auto-fill and clickable Google Maps icons in card and chat
+  - [x] AI appraisal and counterfeiting detector: Validates vendor Certificate IDs (Proof ID) and title keywords
+  - [x] Logo rotation: 3D rotating custom logo on startup loading screen
+- [x] Advanced System Integrations (Part 2)
+  - [x] Edit chat message: Outgoing text bubbles have Pencil icon to modify text inline (real-time SignalR sync)
+  - [x] Delete chat message: Outgoing bubbles have Trash icon to wipe messages on both screens (real-time SignalR sync)
+  - [x] Clear conversation: "Clear Chat" button in chat header deletes session history WhatsApp style
+  - [x] Floating Corner AI Bidding Agent: Expandable pulsing widget calculating win chances and pre-filling bids
+- [x] Advanced System Integrations (Part 3)
+  - [x] Change Password Log History: Settings lists previous modifications logs (date, event type, IP)
+  - [x] Auction Extension: Seller can extend bidding deadline for active live cards, updating clients in real time via SignalR
+- [x] Advanced System Integrations (Part 4)
+  - [x] Real-time AI database analytics query endpoint (`/api/auctions/ai-query`)
+  - [x] Left corner real-time sliding upload notifications (SignalR triggered)
+  - [x] Edit Profile details in Settings verifying current user password
+  - [x] Relocated Log Out action into Settings panel (removed from sidebar)
+  - [x] Auto-translation for voice transcripts upon selecting receiver language
+  - [x] Mobile responsive drawer sidebar toggle layout
+- [x] Verification & Final Walkthrough
+  - [x] Verify compilation and run build checks
+  - [x] Update walkthrough.md with verification summary

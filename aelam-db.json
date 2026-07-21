@@ -1,0 +1,73 @@
+{
+  "users": [
+    {
+      "id": 1,
+      "name": "AELAM Admin",
+      "email": "admin@aelam.local",
+      "passwordHash": "e74fee7989d5b61709409811711ca278$SwkRJVJT46QVr25rJasUb44FOhCI0EPhj/XO4FGUQfc=",
+      "role": "admin",
+      "verified": true,
+      "status": "active",
+      "createdAt": 1783609452226
+    },
+    {
+      "id": 2,
+      "name": "Manimegalai Senguttuvan",
+      "email": "manimegalaisenguttuvan1009@gmail.com",
+      "passwordHash": "53d393a11d3563dc0841de171747e127$i7q5FOMvVZTbooJsk9/cgnexP7amUFNNsWS8jWeO4Ns=",
+      "role": "seller",
+      "verified": true,
+      "status": "active",
+      "createdAt": 1783609545674
+    },
+    {
+      "id": 3,
+      "name": "Manimegalai Senguttuvan",
+      "email": "manimegalaisenguttuva1009@gmail.com",
+      "passwordHash": "f0d6d05f739051d5b9bac813af75131c$DEB7J1YcepqTxzp2NcNQwKLHEMW9F+KOf/tL+j6qQ70=",
+      "role": "seller",
+      "verified": false,
+      "status": "active",
+      "createdAt": 1783609607612
+    },
+    {
+      "id": 4,
+      "name": "Manimegalai Senguttuvan",
+      "email": "717824i136@kce.ac.in",
+      "passwordHash": "5c5262817acc7bccb413c01b6e3df9d1$D8rW/3oaJ1r4hziv0UYPh20qJQ59BRRIQplWdsVDKU0=",
+      "role": "seller",
+      "verified": false,
+      "status": "active",
+      "createdAt": 1783609859142
+    }
+  ],
+  "otps": [
+    {
+      "id": 1,
+      "email": "manimegalaisenguttuvan1009@gmail.com",
+      "otp": "177506",
+      "purpose": "register",
+      "expiresAt": 1783610145674,
+      "consumed": true
+    },
+    {
+      "id": 2,
+      "email": "manimegalaisenguttuva1009@gmail.com",
+      "otp": "478880",
+      "purpose": "register",
+      "expiresAt": 1783610207612,
+      "consumed": false
+    },
+    {
+      "id": 3,
+      "email": "717824i136@kce.ac.in",
+      "otp": "621520",
+      "purpose": "register",
+      "expiresAt": 1783610459142,
+      "consumed": false
+    }
+  ],
+  "auctions": [],
+  "bids": [],
+  "adminLogs": []
+}

@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AELAM Real-Time Auction</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <section class="splash" id="splash">
+      <img src="./assets/aelam.png" alt="AELAM logo" />
+      <div class="loader"></div>
+    </section>
+
+    <main class="auth-screen hidden" id="authScreen">
+      <section class="auth-brand">
+        <img src="./assets/aelam.png" alt="AELAM logo" />
+        <p class="eyebrow">Smart auctions. Better deals.</p>
+        <h1>Welcome back to AELAM</h1>
+        <p>Login to continue into your seller, bidder, or admin workspace. New users verify with a real email OTP before entering the live auction floor.</p>
+      </section>
+
+      <section class="auth-card">
+        <div class="auth-heading">
+          <p class="eyebrow" id="authEyebrow">Secure access</p>
+          <h2 id="authTitle">Login to your account</h2>
+          <p id="authHint">Use your registered email and password. AELAM opens the correct panel automatically.</p>
+        </div>
+
+        <form id="loginForm" class="auth-form">
+          <label>Email <input name="email" type="email" required placeholder="you@example.com" /></label>
+          <label>Password <input name="password" type="password" required placeholder="Your password" /></label>
+          <button class="primary-button">Login</button>
+          <p class="form-switch">No account? <button type="button" class="link-button" data-auth="register">Create seller or bidder account</button></p>
+          <p class="admin-note">Admin default: <strong>admin@aelam.local</strong> / <strong>admin123</strong></p>
+        </form>
+
+        <form id="registerForm" class="auth-form hidden">
+          <div class="role-choice">
+            <button type="button" class="role-pill active" data-role="seller">Seller</button>
+            <button type="button" class="role-pill" data-role="bidder">Bidder</button>
+          </div>
+          <label>Name <input name="name" required placeholder="Your name" /></label>
+          <label>Email <input name="email" type="email" required placeholder="you@example.com" /></label>
+          <label>Password <input name="password" type="password" required minlength="6" placeholder="Minimum 6 characters" /></label>
+          <button class="primary-button">Send OTP</button>
+          <p class="form-switch">Already have an account? <button type="button" class="link-button" data-auth="login">Back to login</button></p>
+        </form>
+
+        <form id="otpForm" class="auth-form hidden">
+          <label>Email <input name="email" type="email" required readonly placeholder="you@example.com" /></label>
+          <div class="otp-input-container">
+            <label>OTP 
+              <div class="otp-fields">
+                <input type="text" class="otp-digit" maxlength="1" pattern="\d" required />
+                <input type="text" class="otp-digit" maxlength="1" pattern="\d" required />
+                <input type="text" class="otp-digit" maxlength="1" pattern="\d" required />
+                <input type="text" class="otp-digit" maxlength="1" pattern="\d" required />
+                <input type="text" class="otp-digit" maxlength="1" pattern="\d" required />
+                <input type="text" class="otp-digit" maxlength="1" pattern="\d" required />
+              </div>
+              <input name="otp" type="hidden" id="otpFull" />
+            </label>
+          </div>
+          <button class="primary-button">Verify account</button>
+          <p class="form-switch">Didn't get code? <button type="button" class="link-button" id="resendOtp">Resend OTP</button></p>
+          <p class="form-switch">Entered wrong email? <button type="button" class="link-button" data-auth="register">Register again</button></p>
+        </form>
+
+        <p class="message" id="authMessage"></p>
+      </section>
+    </main>
+
+    <main class="app hidden" id="app">
+      <aside class="sidebar">
+        <img class="side-logo" src="./assets/aelam.png" alt="AELAM logo" />
+        <div class="user-box">
+          <p id="userName">User</p>
+          <span id="userRole">role</span>
+        </div>
+        <nav id="appNav"></nav>
+        <button class="ghost-button" id="logoutButton">Logout</button>
+      </aside>
+
+      <section class="workspace">
+        <header class="topbar">
+          <div>
+            <p class="eyebrow">AELAM live system</p>
+            <h2 id="workspaceTitle">Dashboard</h2>
+          </div>
+          <div class="live-chip"><span></span> realtime connected</div>
+        </header>
+
+        <section class="view" id="sellerView">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">Seller panel</p>
+              <h3>Upload your item</h3>
+            </div>
+          </div>
+          <form class="panel-form" id="auctionForm">
+            <label>Item title <input name="title" required placeholder="Example: Vintage bike" /></label>
+            <label>Category
+              <select name="category">
+                <option>Electronics</option>
+                <option>Vehicles</option>
+                <option>Art</option>
+                <option>Luxury</option>
+                <option>Furniture</option>
+              </select>
+            </label>
+            <label>Start price <input name="startPrice" type="number" min="1" required /></label>
+            <label>Reserve price <input name="reservePrice" type="number" min="1" required /></label>
+            <label>Minimum bid increment <input name="minIncrement" type="number" min="1" required value="100" /></label>
+            <label>Upload image <input name="image" type="file" accept="image/*" /></label>
+            <label class="wide">Description <textarea name="description" required placeholder="Condition, proof, details, documents"></textarea></label>
+            <button class="primary-button">Submit to admin</button>
+          </form>
+          <div class="grid" id="sellerAuctions"></div>
+        </section>
+
+        <section class="view" id="bidderView">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">Bidder panel</p>
+              <h3>Live auctions</h3>
+            </div>
+          </div>
+          <div class="grid" id="liveAuctions"></div>
+          <aside class="bid-history" id="bidHistory"></aside>
+        </section>
+
+        <section class="view" id="adminView">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">Admin panel</p>
+              <h3>Approve listings and remove suspicious data</h3>
+            </div>
+          </div>
+          <div class="stats" id="adminStats"></div>
+          <div class="grid" id="adminAuctions"></div>
+        </section>
+      </section>
+    </main>
+
+    <script src="./app.js"></script>
+  </body>
+</html>
