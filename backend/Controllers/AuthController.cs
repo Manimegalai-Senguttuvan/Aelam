@@ -35,6 +35,7 @@ namespace Backend.Controllers
             public string Email { get; set; } = string.Empty;
             public string PhoneNumber { get; set; } = string.Empty;
             public string Password { get; set; } = string.Empty;
+            public bool AllowEmailNotifications { get; set; } = true;
         }
 
         public class LoginRequest
@@ -96,6 +97,14 @@ namespace Backend.Controllers
             user.PasswordHash = _passwordHasher.HashPassword(user, request.Password);
 
             _context.Users.Add(user);
+            await _context.SaveChangesAsync();
+
+            var profile = new UserProfile
+            {
+                UserId = user.Id,
+                EmailNotificationsEnabled = request.AllowEmailNotifications
+            };
+            _context.UserProfiles.Add(profile);
 
             // Generate 6-digit OTP
             var otpCode = new Random().Next(100000, 999999).ToString();

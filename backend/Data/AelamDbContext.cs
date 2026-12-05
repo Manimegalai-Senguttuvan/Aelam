@@ -16,6 +16,14 @@ namespace Backend.Data
         public DbSet<ChatMessage> ChatMessages { get; set; } = null!;
         public DbSet<OtpCode> OtpCodes { get; set; } = null!;
         public DbSet<PasswordChangeLog> PasswordChangeLogs { get; set; } = null!;
+        public DbSet<UserProfile> UserProfiles { get; set; } = null!;
+        public DbSet<Follow> Follows { get; set; } = null!;
+        public DbSet<Notification> Notifications { get; set; } = null!;
+        public DbSet<Transaction> Transactions { get; set; } = null!;
+        public DbSet<WatchlistItem> WatchlistItems { get; set; } = null!;
+        public DbSet<Review> Reviews { get; set; } = null!;
+        public DbSet<ProductImage> ProductImages { get; set; } = null!;
+        public DbSet<AutoBid> AutoBids { get; set; } = null!;
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -69,6 +77,110 @@ namespace Backend.Data
                 .HasForeignKey(l => l.UserId)
                 .OnDelete(DeleteBehavior.Cascade);
 
+            // UserProfile -> User
+            modelBuilder.Entity<UserProfile>()
+                .HasOne(p => p.User)
+                .WithMany()
+                .HasForeignKey(p => p.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            modelBuilder.Entity<UserProfile>()
+                .HasIndex(p => p.UserId)
+                .IsUnique();
+
+            // Follow relationships
+            modelBuilder.Entity<Follow>()
+                .HasOne(f => f.Follower)
+                .WithMany()
+                .HasForeignKey(f => f.FollowerId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            modelBuilder.Entity<Follow>()
+                .HasOne(f => f.Following)
+                .WithMany()
+                .HasForeignKey(f => f.FollowingId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            modelBuilder.Entity<Follow>()
+                .HasIndex(f => new { f.FollowerId, f.FollowingId })
+                .IsUnique();
+
+            // Notification -> User
+            modelBuilder.Entity<Notification>()
+                .HasOne(n => n.User)
+                .WithMany()
+                .HasForeignKey(n => n.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            // Transaction relationships
+            modelBuilder.Entity<Transaction>()
+                .HasOne(t => t.Auction)
+                .WithMany()
+                .HasForeignKey(t => t.AuctionId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            modelBuilder.Entity<Transaction>()
+                .HasOne(t => t.Buyer)
+                .WithMany()
+                .HasForeignKey(t => t.BuyerId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            modelBuilder.Entity<Transaction>()
+                .HasOne(t => t.Seller)
+                .WithMany()
+                .HasForeignKey(t => t.SellerId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            // WatchlistItem
+            modelBuilder.Entity<WatchlistItem>()
+                .HasOne(w => w.User)
+                .WithMany()
+                .HasForeignKey(w => w.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            modelBuilder.Entity<WatchlistItem>()
+                .HasOne(w => w.Auction)
+                .WithMany()
+                .HasForeignKey(w => w.AuctionId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            modelBuilder.Entity<WatchlistItem>()
+                .HasIndex(w => new { w.UserId, w.AuctionId })
+                .IsUnique();
+
+            // Review
+            modelBuilder.Entity<Review>()
+                .HasOne(r => r.Reviewer)
+                .WithMany()
+                .HasForeignKey(r => r.ReviewerId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            modelBuilder.Entity<Review>()
+                .HasOne(r => r.Seller)
+                .WithMany()
+                .HasForeignKey(r => r.SellerId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            // ProductImage
+            modelBuilder.Entity<ProductImage>()
+                .HasOne(pi => pi.Auction)
+                .WithMany()
+                .HasForeignKey(pi => pi.AuctionId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            // AutoBid
+            modelBuilder.Entity<AutoBid>()
+                .HasOne(ab => ab.Auction)
+                .WithMany()
+                .HasForeignKey(ab => ab.AuctionId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            modelBuilder.Entity<AutoBid>()
+                .HasOne(ab => ab.Bidder)
+                .WithMany()
+                .HasForeignKey(ab => ab.BidderId)
+                .OnDelete(DeleteBehavior.Cascade);
+
             // Seed default Admin User (which is verified by default)
             var adminUser = new User
             {
@@ -85,6 +197,16 @@ namespace Backend.Data
             adminUser.PasswordHash = hasher.HashPassword(adminUser, "admin123");
 
             modelBuilder.Entity<User>().HasData(adminUser);
+
+            // Seed admin profile
+            modelBuilder.Entity<UserProfile>().HasData(new UserProfile
+            {
+                Id = 1,
+                UserId = 1,
+                Bio = "Official AELAM Administrator",
+                IsVerified = true,
+                CreatedAt = new System.DateTime(2026, 1, 1, 0, 0, 0, System.DateTimeKind.Utc)
+            });
         }
     }
 }

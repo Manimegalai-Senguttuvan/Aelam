@@ -26,5 +26,13 @@ namespace Backend.Models
         public DateTime EndTime { get; set; }
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
         public bool Suspicious { get; set; } = false;
+        [System.ComponentModel.DataAnnotations.Schema.NotMapped]
+        public string PaymentMode { get; set; } = "upi"; // 'upi', 'qr', 'both'
+
+        [System.ComponentModel.DataAnnotations.Schema.NotMapped]
+        public string? SellerUpi { get; set; }
+
+        [System.ComponentModel.DataAnnotations.Schema.NotMapped]
+        public string? SellerQrCode { get; set; }
     }
 }

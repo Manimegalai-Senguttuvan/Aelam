@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# .NET build artifacts
+backend/bin/
+backend/obj/
+bin/
+obj/
+
+# Frontend build output
+frontend/dist/
+frontend/dist-ssr/
+
+# Environment & local logs
+.env
+*.log
+npm-debug.log*
+dev-mailbox.txt
+backend/dev-mailbox.txt
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Agent & temporary scratch files
+.agents/
+test_doc.docx
+xeroz_dump.txt
+build_docs.py
+build_interview_docx.py

@@ -24,14 +24,12 @@ namespace Backend.Services
             var host = _config["Smtp:Host"] ?? "smtp.gmail.com";
             var portString = _config["Smtp:Port"] ?? "587";
             int.TryParse(portString, out int port);
-            var from = _config["Smtp:FromEmail"] ?? "manimegalaisenguttuvan1009@gmail.com";
-            var username = _config["Smtp:Username"] ?? "manimegalaisenguttuvan1009@gmail.com";
+            var from = _config["Smtp:FromEmail"] ?? "aelamapplication@gmail.com";
+            var username = _config["Smtp:Username"] ?? "aelamapplication@gmail.com";
             var password = _config["Smtp:Password"] ?? "";
 
-            // Logger message for convenience
             var logMessage = $"[OTP EMAIL] Verification code for {toEmail} is: {otpCode} (Generated at {DateTime.UtcNow} UTC)\n";
             
-            // Append to local dev mailbox file for backup and local developer testing
             try
             {
                 var mailboxPath = Path.Combine(Directory.GetCurrentDirectory(), "dev-mailbox.txt");
@@ -43,7 +41,6 @@ namespace Backend.Services
                 _logger.LogError($"Failed to write OTP to dev-mailbox.txt: {ex.Message}");
             }
 
-            // Check if password has been configured. If it's the placeholder, fallback to dev logging only.
             if (string.IsNullOrEmpty(password) || password == "YOUR_GMAIL_APP_PASSWORD")
             {
                 _logger.LogWarning("SMTP Password not configured. Falling back to local logging. Check dev-mailbox.txt in project root for your OTP code!");
@@ -56,33 +53,23 @@ namespace Backend.Services
                 {
                     Credentials = new NetworkCredential(username, password),
                     EnableSsl = true,
-                    Timeout = 15000 // 15 seconds
+                    Timeout = 15000
                 };
 
                 using var mail = new MailMessage(from, toEmail)
                 {
-                    Subject = "AELAM Real-Time Auctions - Email Verification",
-                    Body = $@"Hello,
-
-Welcome to AELAM Real-Time Auctions!
-
-Your verification code is: {otpCode}
-
-This OTP is valid for 10 minutes. If you did not register for an AELAM account, please ignore this email.
-
-Happy bidding!
-The AELAM Auction Floor",
+                    Subject = "AELAM - Email Verification",
+                    Body = $"Hello,\n\nWelcome to AELAM!\n\nYour verification code is: {otpCode}\n\nThis OTP is valid for 10 minutes.\n\nBest regards,\nAELAM Team",
                     IsBodyHtml = false
                 };
 
                 await client.SendMailAsync(mail);
-                _logger.LogInformation($"Real-time OTP email successfully sent to {toEmail} via SMTP.");
+                _logger.LogInformation($"OTP email successfully sent to {toEmail} via SMTP.");
                 return true;
             }
             catch (Exception ex)
             {
                 _logger.LogError($"SMTP Mail delivery failure to {toEmail}: {ex.Message}");
-                // Log detailed inner exception if present
                 if (ex.InnerException != null)
                 {
                     _logger.LogError($"Inner Exception: {ex.InnerException.Message}");
@@ -96,14 +83,12 @@ The AELAM Auction Floor",
             var host = _config["Smtp:Host"] ?? "smtp.gmail.com";
             var portString = _config["Smtp:Port"] ?? "587";
             int.TryParse(portString, out int port);
-            var from = _config["Smtp:FromEmail"] ?? "manimegalaisenguttuvan1009@gmail.com";
-            var username = _config["Smtp:Username"] ?? "manimegalaisenguttuvan1009@gmail.com";
+            var from = _config["Smtp:FromEmail"] ?? "aelamapplication@gmail.com";
+            var username = _config["Smtp:Username"] ?? "aelamapplication@gmail.com";
             var password = _config["Smtp:Password"] ?? "";
 
-            // Logger message for convenience
             var logMessage = $"[EMAIL SENT] To: {toEmail}\nSubject: {subject}\nBody:\n{body}\n(Sent at {DateTime.UtcNow} UTC)\n----------------------------------------\n";
             
-            // Append to local dev mailbox file for backup and local developer testing
             try
             {
                 var mailboxPath = Path.Combine(Directory.GetCurrentDirectory(), "dev-mailbox.txt");
@@ -115,10 +100,9 @@ The AELAM Auction Floor",
                 _logger.LogError($"Failed to write email to dev-mailbox.txt: {ex.Message}");
             }
 
-            // Check if password has been configured
             if (string.IsNullOrEmpty(password) || password == "YOUR_GMAIL_APP_PASSWORD")
             {
-                _logger.LogWarning("SMTP Password not configured. Falling back to local logging. Check dev-mailbox.txt in project root for email contents!");
+                _logger.LogWarning("SMTP Password not configured. Falling back to local logging.");
                 return false;
             }
 
@@ -128,7 +112,7 @@ The AELAM Auction Floor",
                 {
                     Credentials = new NetworkCredential(username, password),
                     EnableSsl = true,
-                    Timeout = 15000 // 15 seconds
+                    Timeout = 15000
                 };
 
                 using var mail = new MailMessage(from, toEmail)
