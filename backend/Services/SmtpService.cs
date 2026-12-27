@@ -53,7 +53,7 @@ namespace Backend.Services
                 {
                     Credentials = new NetworkCredential(username, password),
                     EnableSsl = true,
-                    Timeout = 15000
+                    Timeout = 45000
                 };
 
                 using var mail = new MailMessage(from, toEmail)
@@ -112,7 +112,7 @@ namespace Backend.Services
                 {
                     Credentials = new NetworkCredential(username, password),
                     EnableSsl = true,
-                    Timeout = 15000
+                    Timeout = 45000
                 };
 
                 using var mail = new MailMessage(from, toEmail)

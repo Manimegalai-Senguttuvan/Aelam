@@ -3,19 +3,128 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
 using Backend.Data;
 using Backend.Models;
+using Backend.Services;
+using System.Diagnostics;
 using System.Security.Claims;
 
 namespace Backend.Controllers
 {
+    public class SearchIndexItem
+    {
+        public int Id { get; set; }
+        public int SellerId { get; set; }
+        public string Title { get; set; } = string.Empty;
+        public string TitleLower { get; set; } = string.Empty;
+        public string Category { get; set; } = string.Empty;
+        public string Description { get; set; } = string.Empty;
+        public string ImageUrl { get; set; } = string.Empty;
+        public decimal StartPrice { get; set; }
+        public decimal CurrentBid { get; set; }
+        public string Status { get; set; } = string.Empty;
+        public DateTime EndTime { get; set; }
+        public DateTime CreatedAt { get; set; }
+    }
+
+    public class SortedAuctionIndex
+    {
+        public List<SearchIndexItem> ByTitle { get; set; } = new();
+        public List<SearchIndexItem> ByPrice { get; set; } = new();
+    }
+
     [ApiController]
     [Route("api/[controller]")]
     public class SearchController : ControllerBase
     {
+        private const string SearchIndexCacheKey = "aelam:search_index_v1";
         private readonly AelamDbContext _context;
+        private readonly RedisCacheService _cacheService;
 
-        public SearchController(AelamDbContext context)
+        public SearchController(AelamDbContext context, RedisCacheService cacheService)
         {
             _context = context;
+            _cacheService = cacheService;
+        }
+
+        private async Task<SortedAuctionIndex> GetSortedIndexAsync()
+        {
+            var cached = await _cacheService.GetAsync<SortedAuctionIndex>(SearchIndexCacheKey);
+            if (cached != null) return cached;
+
+            var items = await _context.Auctions
+                .AsNoTracking()
+                .Select(a => new SearchIndexItem
+                {
+                    Id = a.Id,
+                    SellerId = a.SellerId,
+                    Title = a.Title,
+                    TitleLower = (a.Title ?? string.Empty).ToLower(),
+                    Category = a.Category,
+                    Description = a.Description,
+                    ImageUrl = a.ImageUrl,
+                    StartPrice = a.StartPrice,
+                    CurrentBid = a.CurrentBid,
+                    Status = a.Status,
+                    EndTime = a.EndTime,
+                    CreatedAt = a.CreatedAt
+                })
+                .ToListAsync();
+
+            var index = new SortedAuctionIndex
+            {
+                ByTitle = items.OrderBy(i => i.TitleLower, StringComparer.Ordinal).ToList(),
+                ByPrice = items.OrderBy(i => i.CurrentBid).ToList()
+            };
+
+            await _cacheService.SetAsync(SearchIndexCacheKey, index, TimeSpan.FromSeconds(30));
+            return index;
+        }
+
+        // O(log n) lower bound for title prefix binary search
+        private static int LowerBoundTitle(List<SearchIndexItem> sorted, string prefix, ref int comparisons)
+        {
+            int low = 0, high = sorted.Count;
+            while (low < high)
+            {
+                comparisons++;
+                int mid = low + ((high - low) / 2);
+                if (string.Compare(sorted[mid].TitleLower, prefix, StringComparison.Ordinal) < 0)
+                    low = mid + 1;
+                else
+                    high = mid;
+            }
+            return low;
+        }
+
+        // O(log n) lower bound for price binary search
+        private static int LowerBoundPrice(List<SearchIndexItem> sorted, decimal minPrice, ref int comparisons)
+        {
+            int low = 0, high = sorted.Count;
+            while (low < high)
+            {
+                comparisons++;
+                int mid = low + ((high - low) / 2);
+                if (sorted[mid].CurrentBid < minPrice)
+                    low = mid + 1;
+                else
+                    high = mid;
+            }
+            return low;
+        }
+
+        // O(log n) upper bound for price binary search (first element > maxPrice)
+        private static int UpperBoundPrice(List<SearchIndexItem> sorted, decimal maxPrice, ref int comparisons)
+        {
+            int low = 0, high = sorted.Count;
+            while (low < high)
+            {
+                comparisons++;
+                int mid = low + ((high - low) / 2);
+                if (sorted[mid].CurrentBid <= maxPrice)
+                    low = mid + 1;
+                else
+                    high = mid;
+            }
+            return low;
         }
 
         [HttpGet("auctions")]
@@ -29,40 +138,83 @@ namespace Backend.Controllers
             [FromQuery] int page = 1,
             [FromQuery] int pageSize = 20)
         {
-            var query = _context.Auctions.AsQueryable();
+            page = Math.Max(1, page);
+            pageSize = Math.Clamp(pageSize, 1, 100);
+
+            var sw = Stopwatch.StartNew();
+            var index = await GetSortedIndexAsync();
+            int comparisons = 0;
+            string algorithm = "binary_search_index";
+
+            IEnumerable<SearchIndexItem> candidates;
 
             if (!string.IsNullOrWhiteSpace(q))
             {
-                var lowerQ = q.ToLower();
-                query = query.Where(a =>
-                    a.Title.ToLower().Contains(lowerQ) ||
-                    a.Description.ToLower().Contains(lowerQ) ||
-                    a.Category.ToLower().Contains(lowerQ));
+                var lowerQ = q.Trim().ToLowerInvariant();
+                var startIdx = LowerBoundTitle(index.ByTitle, lowerQ, ref comparisons);
+                var prefixMatches = new List<SearchIndexItem>();
+
+                for (int i = startIdx; i < index.ByTitle.Count; i++)
+                {
+                    comparisons++;
+                    if (index.ByTitle[i].TitleLower.StartsWith(lowerQ, StringComparison.Ordinal))
+                        prefixMatches.Add(index.ByTitle[i]);
+                    else
+                        break;
+                }
+
+                if (prefixMatches.Count > 0)
+                {
+                    candidates = prefixMatches;
+                    algorithm = "binary_search_prefix";
+                }
+                else
+                {
+                    // Fallback to substring scan across title/description/category if no exact prefix match
+                    candidates = index.ByTitle.Where(a =>
+                        a.TitleLower.Contains(lowerQ, StringComparison.Ordinal) ||
+                        (a.Description ?? string.Empty).Contains(lowerQ, StringComparison.OrdinalIgnoreCase) ||
+                        (a.Category ?? string.Empty).Contains(lowerQ, StringComparison.OrdinalIgnoreCase));
+                    algorithm = "binary_search_then_substring_fallback";
+                }
+            }
+            else if (minPrice.HasValue || maxPrice.HasValue)
+            {
+                int lowIdx = minPrice.HasValue ? LowerBoundPrice(index.ByPrice, minPrice.Value, ref comparisons) : 0;
+                int highIdx = maxPrice.HasValue ? UpperBoundPrice(index.ByPrice, maxPrice.Value, ref comparisons) : index.ByPrice.Count;
+                int count = Math.Max(0, highIdx - lowIdx);
+                candidates = index.ByPrice.Skip(lowIdx).Take(count);
+                algorithm = "binary_search_price_range";
+            }
+            else
+            {
+                candidates = index.ByTitle;
             }
 
             if (!string.IsNullOrWhiteSpace(category))
-                query = query.Where(a => a.Category == category);
+                candidates = candidates.Where(a => string.Equals(a.Category, category, StringComparison.OrdinalIgnoreCase));
 
             if (minPrice.HasValue)
-                query = query.Where(a => a.CurrentBid >= minPrice.Value);
+                candidates = candidates.Where(a => a.CurrentBid >= minPrice.Value);
 
             if (maxPrice.HasValue)
-                query = query.Where(a => a.CurrentBid <= maxPrice.Value);
+                candidates = candidates.Where(a => a.CurrentBid <= maxPrice.Value);
 
             if (!string.IsNullOrWhiteSpace(status))
-                query = query.Where(a => a.Status == status);
+                candidates = candidates.Where(a => string.Equals(a.Status, status, StringComparison.OrdinalIgnoreCase));
 
-            query = sortBy?.ToLower() switch
+            var ordered = sortBy?.ToLowerInvariant() switch
             {
-                "price_asc" => query.OrderBy(a => a.CurrentBid),
-                "price_desc" => query.OrderByDescending(a => a.CurrentBid),
-                "ending_soon" => query.OrderBy(a => a.EndTime),
-                "newest" => query.OrderByDescending(a => a.CreatedAt),
-                _ => query.OrderByDescending(a => a.CreatedAt)
+                "price_asc" => candidates.OrderBy(a => a.CurrentBid),
+                "price_desc" => candidates.OrderByDescending(a => a.CurrentBid),
+                "ending_soon" => candidates.OrderBy(a => a.EndTime),
+                "newest" => candidates.OrderByDescending(a => a.CreatedAt),
+                _ => candidates.OrderByDescending(a => a.CreatedAt)
             };
 
-            var total = await query.CountAsync();
-            var auctions = await query
+            var allMatches = ordered.ToList();
+            var total = allMatches.Count;
+            var auctions = allMatches
                 .Skip((page - 1) * pageSize)
                 .Take(pageSize)
                 .Select(a => new
@@ -79,9 +231,21 @@ namespace Backend.Controllers
                     endTime = a.EndTime,
                     createdAt = a.CreatedAt
                 })
-                .ToListAsync();
+                .ToList();
 
-            return Ok(new { auctions, total, page, pageSize, totalPages = (int)Math.Ceiling((double)total / pageSize) });
+            sw.Stop();
+            return Ok(new
+            {
+                auctions,
+                total,
+                page,
+                pageSize,
+                totalPages = (int)Math.Ceiling((double)total / pageSize),
+                searchAlgorithm = algorithm,
+                comparisons,
+                cacheProvider = _cacheService.ProviderName,
+                elapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 3)
+            });
         }
 
         [Authorize]

@@ -1,11 +1,14 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using Backend.Data;
 using Backend.Models;
 using Backend.Hubs;
 using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Backend.Controllers
@@ -17,20 +20,104 @@ namespace Backend.Controllers
     {
         private readonly AelamDbContext _context;
         private readonly IHubContext<ChatHub> _hubContext;
+        private readonly IConfiguration _configuration;
 
-        public ChatController(AelamDbContext context, IHubContext<ChatHub> hubContext)
+        public ChatController(AelamDbContext context, IHubContext<ChatHub> hubContext, IConfiguration configuration)
         {
             _context = context;
             _hubContext = hubContext;
+            _configuration = configuration;
+        }
+
+        [HttpGet("xmpp-config")]
+        public IActionResult GetXmppConfig()
+        {
+            var userIdString = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            if (string.IsNullOrEmpty(userIdString) || !int.TryParse(userIdString, out int userId))
+            {
+                return Unauthorized(new { error = "Not authorized." });
+            }
+
+            var enabled = _configuration.GetValue<bool>("Xmpp:Enabled");
+            var domain = _configuration["Xmpp:Domain"] ?? "aelam.local";
+            var wsUrl = _configuration["Xmpp:WsUrl"] ?? "ws://localhost:5280/ws";
+            var sharedSecret = _configuration["Xmpp:SharedSecret"]
+                ?? _configuration["Jwt:Key"]
+                ?? "AELAM_XMPP_DEV_SECRET";
+
+            var username = $"user_{userId}";
+            var jid = $"{username}@{domain}";
+            var expiresAt = DateTimeOffset.UtcNow.AddHours(6).ToUnixTimeSeconds();
+            var payload = $"{username}:{expiresAt}";
+
+            using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(sharedSecret));
+            var sig = Convert.ToBase64String(hmac.ComputeHash(Encoding.UTF8.GetBytes(payload)));
+
+            return Ok(new
+            {
+                enabled,
+                domain,
+                wsUrl,
+                username,
+                jid,
+                expiresAt,
+                token = $"{expiresAt}.{sig}"
+            });
         }
 
         public class SendMessageRequest
         {
-            public int AuctionId { get; set; }
+            public int? ReceiverId { get; set; }
+            public int? AuctionId { get; set; }
             public string? Text { get; set; }
             public string? PhotoData { get; set; } // Base64
             public string? AudioData { get; set; } // Base64
             public string? VideoData { get; set; } // Base64
+        }
+
+        [HttpGet("directory")]
+        public async Task<IActionResult> GetUserDirectory([FromQuery] string? q)
+        {
+            var userIdString = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            if (!int.TryParse(userIdString, out int userId))
+            {
+                return Unauthorized(new { error = "Not authorized." });
+            }
+
+            var query = _context.Users
+                .Where(u => u.Id != userId && u.IsVerified && u.Role != "admin");
+
+            if (!string.IsNullOrWhiteSpace(q))
+            {
+                var lowerQ = q.Trim().ToLower();
+                query = query.Where(u => u.Name.ToLower().Contains(lowerQ) || u.Email.ToLower().Contains(lowerQ));
+            }
+
+            var matchedUsers = await query
+                .OrderBy(u => u.Name)
+                .Take(30)
+                .ToListAsync();
+
+            var userIds = matchedUsers.Select(u => u.Id).ToList();
+            var profiles = await _context.UserProfiles
+                .Where(p => userIds.Contains(p.UserId))
+                .ToDictionaryAsync(p => p.UserId);
+
+            var users = matchedUsers.Select(u =>
+            {
+                profiles.TryGetValue(u.Id, out var prof);
+                return new
+                {
+                    id = u.Id,
+                    name = u.Name,
+                    role = u.Role,
+                    avatarUrl = prof?.AvatarUrl,
+                    isPrivate = prof?.IsPrivate ?? false,
+                    isVerified = prof?.IsVerified ?? u.IsVerified
+                };
+            });
+
+            return Ok(new { users });
         }
 
         [HttpGet("sessions")]
@@ -42,140 +129,88 @@ namespace Backend.Controllers
                 return Unauthorized(new { error = "Not authorized." });
             }
 
-            // Fetch all auctions where the current user is the seller
-            // OR where the current user has sent/received any message
-            var sellerAuctionIds = await _context.Auctions
-                .Where(a => a.SellerId == userId)
-                .Select(a => a.Id)
-                .ToListAsync();
-
-            var messagedAuctionIds = await _context.ChatMessages
+            var allUserMessages = await _context.ChatMessages
+                .Include(m => m.Sender)
+                .Include(m => m.Receiver)
+                .Include(m => m.Auction)
                 .Where(m => m.SenderId == userId || m.ReceiverId == userId)
-                .Select(m => m.AuctionId)
+                .OrderByDescending(m => m.CreatedAt)
+                .ToListAsync();
+
+            var peerIds = allUserMessages
+                .Select(m => m.SenderId == userId ? m.ReceiverId : m.SenderId)
                 .Distinct()
-                .ToListAsync();
+                .ToList();
 
-            var allAuctionIds = sellerAuctionIds.Union(messagedAuctionIds).Distinct().ToList();
-
-            var chatAuctions = await _context.Auctions
-                .Include(a => a.Seller)
-                .Where(a => allAuctionIds.Contains(a.Id))
-                .ToListAsync();
+            var profiles = await _context.UserProfiles
+                .Where(p => peerIds.Contains(p.UserId))
+                .ToDictionaryAsync(p => p.UserId);
 
             var sessions = new List<object>();
 
-            foreach (var a in chatAuctions)
+            foreach (var peerId in peerIds)
             {
-                bool isSeller = a.SellerId == userId;
+                var threadMessages = allUserMessages
+                    .Where(m => (m.SenderId == userId && m.ReceiverId == peerId) ||
+                                (m.SenderId == peerId && m.ReceiverId == userId))
+                    .ToList();
 
-                // For sellers, there can be multiple chat threads (one for each bidder who messaged them).
-                // Let's identify the bidders who have exchanged messages with the seller for this auction.
-                if (isSeller)
+                var lastMsg = threadMessages.FirstOrDefault();
+                if (lastMsg == null) continue;
+
+                var otherUser = lastMsg.SenderId == userId ? lastMsg.Receiver : lastMsg.Sender;
+                if (otherUser == null)
                 {
-                    var activeBidders = await _context.ChatMessages
-                        .Where(m => m.AuctionId == a.Id && m.SenderId != userId)
-                        .Select(m => m.SenderId)
-                        .Union(
-                            _context.ChatMessages
-                            .Where(m => m.AuctionId == a.Id && m.ReceiverId != userId)
-                            .Select(m => m.ReceiverId)
-                        )
-                        .Distinct()
-                        .ToListAsync();
-
-                    // If no one has messaged yet, there is no active chat session display for the seller
-                    foreach (var bidderId in activeBidders)
-                    {
-                        var bidder = await _context.Users.FindAsync(bidderId);
-                        if (bidder == null) continue;
-
-                        var lastMsg = await _context.ChatMessages
-                            .Where(m => m.AuctionId == a.Id && ((m.SenderId == userId && m.ReceiverId == bidderId) || (m.SenderId == bidderId && m.ReceiverId == userId)))
-                            .OrderByDescending(m => m.CreatedAt)
-                            .FirstOrDefaultAsync();
-
-                        var unreadCount = await _context.ChatMessages
-                            .CountAsync(m => m.AuctionId == a.Id && m.SenderId == bidderId && m.ReceiverId == userId && !m.IsRead);
-
-                        sessions.Add(new
-                        {
-                            auctionId = a.Id,
-                            auctionTitle = a.Title,
-                            auctionImageUrl = a.ImageUrl,
-                            otherPartyId = bidderId,
-                            otherPartyName = bidder.Name,
-                            otherPartyPhone = bidder.PhoneNumber,
-                            lastMessageText = lastMsg?.Text ?? (lastMsg?.FileUrl != null ? "[Photo]" : (lastMsg?.AudioUrl != null ? "[Voice Message]" : (lastMsg?.VideoUrl != null ? "[Video Message]" : "No messages yet"))),
-                            lastMessageTime = lastMsg?.CreatedAt ?? a.CreatedAt,
-                            unreadCount = unreadCount,
-                            isSeller = true
-                        });
-                    }
+                    otherUser = await _context.Users.FindAsync(peerId);
                 }
-                else
+                if (otherUser == null) continue;
+
+                profiles.TryGetValue(peerId, out var prof);
+                var unreadCount = threadMessages.Count(m => m.SenderId == peerId && m.ReceiverId == userId && !m.IsRead);
+
+                var latestAuctionMsg = threadMessages.FirstOrDefault(m => m.Auction != null);
+                var ctxAuction = latestAuctionMsg?.Auction;
+
+                sessions.Add(new
                 {
-                    // For bidders, they only chat with the seller
-                    var lastMsg = await _context.ChatMessages
-                        .Where(m => m.AuctionId == a.Id && (m.SenderId == userId || m.ReceiverId == userId))
-                        .OrderByDescending(m => m.CreatedAt)
-                        .FirstOrDefaultAsync();
-
-                    var unreadCount = await _context.ChatMessages
-                        .CountAsync(m => m.AuctionId == a.Id && m.SenderId == a.SellerId && m.ReceiverId == userId && !m.IsRead);
-
-                    sessions.Add(new
-                    {
-                        auctionId = a.Id,
-                        auctionTitle = a.Title,
-                        auctionImageUrl = a.ImageUrl,
-                        otherPartyId = a.SellerId,
-                        otherPartyName = a.Seller?.Name ?? "Seller",
-                        otherPartyPhone = a.Seller?.PhoneNumber ?? string.Empty,
-                        lastMessageText = lastMsg?.Text ?? (lastMsg?.FileUrl != null ? "[Photo]" : (lastMsg?.AudioUrl != null ? "[Voice Message]" : (lastMsg?.VideoUrl != null ? "[Video Message]" : "No messages yet"))),
-                        lastMessageTime = lastMsg?.CreatedAt ?? a.CreatedAt,
-                        unreadCount = unreadCount,
-                        isSeller = false
-                    });
-                }
+                    id = $"chat_user_{peerId}",
+                    auctionId = ctxAuction?.Id,
+                    auctionTitle = ctxAuction?.Title ?? "Direct User Message",
+                    auctionImageUrl = ctxAuction?.ImageUrl ?? "",
+                    otherPartyId = peerId,
+                    otherPartyName = otherUser.Name,
+                    otherPartyAvatar = prof?.AvatarUrl,
+                    otherPartyPhone = (prof == null || !prof.IsPrivate) ? otherUser.PhoneNumber : string.Empty,
+                    lastMessageText = !string.IsNullOrEmpty(lastMsg.Text)
+                        ? lastMsg.Text
+                        : (lastMsg.FileUrl != null ? "[Photo]" : (lastMsg.AudioUrl != null ? "[Voice Message]" : (lastMsg.VideoUrl != null ? "[Video Message]" : ""))),
+                    lastMessageTime = lastMsg.CreatedAt,
+                    unreadCount,
+                    isSeller = ctxAuction != null && ctxAuction.SellerId == userId
+                });
             }
 
-            return Ok(new { sessions = sessions.OrderByDescending(s => ((dynamic)s).lastMessageTime) });
+            return Ok(new { sessions });
         }
 
-        [HttpGet("messages/{auctionId}")]
-        public async Task<IActionResult> GetChatHistory(int auctionId, [FromQuery] int? otherPartyId)
+        [HttpGet("direct/{otherPartyId}")]
+        public async Task<IActionResult> GetDirectMessages(int otherPartyId, [FromQuery] int? beforeId = null, [FromQuery] int limit = 100)
         {
+            limit = Math.Clamp(limit, 1, 100);
             var userIdString = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
             if (string.IsNullOrEmpty(userIdString) || !int.TryParse(userIdString, out int userId))
             {
                 return Unauthorized(new { error = "Not authorized." });
             }
 
-            var auction = await _context.Auctions.FindAsync(auctionId);
-            if (auction == null)
+            var otherUser = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == otherPartyId);
+            if (otherUser == null)
             {
-                return NotFound(new { error = "Auction not found." });
+                return NotFound(new { error = "User not found." });
             }
 
-            bool isSeller = auction.SellerId == userId;
-            int targetOtherPartyId = 0;
-
-            if (isSeller)
-            {
-                if (otherPartyId == null || otherPartyId.Value <= 0)
-                {
-                    return BadRequest(new { error = "Sellers must specify otherPartyId to fetch a specific bidder chat thread." });
-                }
-                targetOtherPartyId = otherPartyId.Value;
-            }
-            else
-            {
-                targetOtherPartyId = auction.SellerId;
-            }
-
-            // Mark incoming messages as read from this specific sender
             var unreadMessages = await _context.ChatMessages
-                .Where(m => m.AuctionId == auctionId && m.SenderId == targetOtherPartyId && m.ReceiverId == userId && !m.IsRead)
+                .Where(m => m.SenderId == otherPartyId && m.ReceiverId == userId && !m.IsRead)
                 .ToListAsync();
 
             if (unreadMessages.Any())
@@ -187,18 +222,31 @@ namespace Backend.Controllers
                 await _context.SaveChangesAsync();
             }
 
-            // Fetch messages in this specific channel
-            var messages = await _context.ChatMessages
-                .Where(m => m.AuctionId == auctionId &&
-                           ((m.SenderId == userId && m.ReceiverId == targetOtherPartyId) ||
-                            (m.SenderId == targetOtherPartyId && m.ReceiverId == userId)))
-                .OrderBy(m => m.CreatedAt)
+            var query = _context.ChatMessages
+                .AsNoTracking()
+                .Include(m => m.Sender)
+                .Include(m => m.Receiver)
+                .Include(m => m.Auction)
+                .Where(m => (m.SenderId == userId && m.ReceiverId == otherPartyId) ||
+                            (m.SenderId == otherPartyId && m.ReceiverId == userId));
+
+            if (beforeId.HasValue && beforeId.Value > 0)
+            {
+                query = query.Where(m => m.Id < beforeId.Value);
+            }
+
+            var pageDesc = await query
+                .OrderByDescending(m => m.Id)
+                .Take(limit)
                 .Select(m => new
                 {
                     id = m.Id,
                     auctionId = m.AuctionId,
+                    auctionTitle = m.Auction != null ? m.Auction.Title : null,
                     senderId = m.SenderId,
+                    senderName = m.Sender != null ? m.Sender.Name : "User",
                     receiverId = m.ReceiverId,
+                    receiverName = m.Receiver != null ? m.Receiver.Name : "User",
                     text = m.Text,
                     fileUrl = m.FileUrl,
                     audioUrl = m.AudioUrl,
@@ -208,9 +256,50 @@ namespace Backend.Controllers
                 })
                 .ToListAsync();
 
-            return Ok(new { messages });
+            pageDesc.Reverse();
+
+            return Ok(new
+            {
+                messages = pageDesc,
+                hasMore = pageDesc.Count == limit,
+                otherParty = new
+                {
+                    id = otherUser.Id,
+                    name = otherUser.Name
+                }
+            });
         }
 
+        [HttpGet("messages/{auctionId}")]
+        public async Task<IActionResult> GetChatHistory(int auctionId, [FromQuery] int? otherPartyId)
+        {
+            var userIdString = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            if (string.IsNullOrEmpty(userIdString) || !int.TryParse(userIdString, out int userId))
+            {
+                return Unauthorized(new { error = "Not authorized." });
+            }
+
+            int targetOtherPartyId = otherPartyId ?? 0;
+
+            if (targetOtherPartyId <= 0)
+            {
+                var auction = await _context.Auctions.FindAsync(auctionId);
+                if (auction == null)
+                {
+                    return NotFound(new { error = "Auction not found." });
+                }
+
+                if (auction.SellerId == userId)
+                {
+                    return BadRequest(new { error = "Sellers must specify otherPartyId to fetch a specific bidder chat thread." });
+                }
+                targetOtherPartyId = auction.SellerId;
+            }
+
+            return await GetDirectMessages(targetOtherPartyId);
+        }
+
+        [EnableRateLimiting("chat")]
         [HttpPost("send")]
         public async Task<IActionResult> SendMessage([FromBody] SendMessageRequest request)
         {
@@ -220,62 +309,70 @@ namespace Backend.Controllers
                 return Unauthorized(new { error = "Not authorized." });
             }
 
-            var auction = await _context.Auctions.FindAsync(request.AuctionId);
-            if (auction == null)
+            int receiverId = request.ReceiverId ?? 0;
+            Auction? auction = null;
+
+            if (request.AuctionId.HasValue && request.AuctionId.Value > 0)
             {
-                return NotFound(new { error = "Auction not found." });
+                auction = await _context.Auctions.FindAsync(request.AuctionId.Value);
             }
 
-            bool isSeller = auction.SellerId == userId;
-            int receiverId = 0;
-
-            if (isSeller)
+            if (receiverId <= 0)
             {
-                // When seller sends, we need to know which bidder thread they are in.
-                // We determine this by finding the most recent message receiver, or checking recent thread logs.
-                // Actually, let's find the active messages. If not found, look at the database.
-                // To keep it simple, we require that the seller can only reply to a thread.
-                // Let's fetch the last message receiver in this auction from this seller.
-                // But a cleaner way is mapping receiverId from active threads.
-                // Let's look up who the seller is chatting with. We will fetch it from the database ChatMessages for this seller:
-                var lastBidderChat = await _context.ChatMessages
-                    .Where(m => m.AuctionId == request.AuctionId && (m.SenderId == userId || m.ReceiverId == userId))
-                    .OrderByDescending(m => m.CreatedAt)
-                    .Select(m => m.SenderId == userId ? m.ReceiverId : m.SenderId)
-                    .FirstOrDefaultAsync();
-
-                if (lastBidderChat == 0)
+                if (auction == null)
                 {
-                    return BadRequest(new { error = "Seller cannot start a chat. Bidders must initiate the message." });
+                    return BadRequest(new { error = "Recipient user (receiverId) is required." });
                 }
-                receiverId = lastBidderChat;
-            }
-            else
-            {
-                receiverId = auction.SellerId;
+
+                if (auction.SellerId == userId)
+                {
+                    var lastBidderChat = await _context.ChatMessages
+                        .Where(m => m.AuctionId == auction.Id && (m.SenderId == userId || m.ReceiverId == userId))
+                        .OrderByDescending(m => m.CreatedAt)
+                        .Select(m => m.SenderId == userId ? m.ReceiverId : m.SenderId)
+                        .FirstOrDefaultAsync();
+
+                    if (lastBidderChat == 0)
+                    {
+                        return BadRequest(new { error = "Please select a specific user to message." });
+                    }
+                    receiverId = lastBidderChat;
+                }
+                else
+                {
+                    receiverId = auction.SellerId;
+                }
             }
 
-            string? fileUrl = null;
-            if (!string.IsNullOrEmpty(request.PhotoData))
+            if (receiverId == userId)
             {
-                fileUrl = await SaveBase64File(request.PhotoData, "image");
+                return BadRequest(new { error = "You cannot send a direct message to yourself." });
             }
 
-            string? audioUrl = null;
-            if (!string.IsNullOrEmpty(request.AudioData))
+            var sender = await _context.Users.FindAsync(userId);
+            var receiver = await _context.Users.FindAsync(receiverId);
+            if (sender == null || receiver == null)
             {
-                audioUrl = await SaveBase64File(request.AudioData, "audio");
+                return NotFound(new { error = "Recipient user not found." });
             }
 
-            string? videoUrl = null;
-            if (!string.IsNullOrEmpty(request.VideoData))
+            if (request.Text != null && request.Text.Length > 2000)
             {
-                videoUrl = await SaveBase64File(request.VideoData, "video");
+                return BadRequest(new { error = "Message cannot exceed 2000 characters." });
+            }
+
+            string? fileUrl = !string.IsNullOrEmpty(request.PhotoData) ? await SaveBase64File(request.PhotoData, "image") : null;
+            string? audioUrl = !string.IsNullOrEmpty(request.AudioData) ? await SaveBase64File(request.AudioData, "audio") : null;
+            string? videoUrl = !string.IsNullOrEmpty(request.VideoData) ? await SaveBase64File(request.VideoData, "video") : null;
+
+            if (string.IsNullOrWhiteSpace(request.Text) && fileUrl == null && audioUrl == null && videoUrl == null)
+            {
+                return BadRequest(new { error = "Message text or attachment is required." });
             }
 
             var chatMessage = new ChatMessage
             {
-                AuctionId = request.AuctionId,
+                AuctionId = auction?.Id,
                 SenderId = userId,
                 ReceiverId = receiverId,
                 Text = request.Text,
@@ -287,29 +384,62 @@ namespace Backend.Controllers
             };
 
             _context.ChatMessages.Add(chatMessage);
+
+            var previewText = !string.IsNullOrWhiteSpace(chatMessage.Text)
+                ? chatMessage.Text
+                : (chatMessage.FileUrl != null ? "Sent a photo" : (chatMessage.AudioUrl != null ? "Sent a voice message" : "Sent a video"));
+
+            var msgNotif = new Notification
+            {
+                UserId = receiverId,
+                Type = "message",
+                Title = $"💬 Message from {sender.Name}",
+                Message = previewText.Length > 100 ? previewText[..100] + "..." : previewText,
+                ActionUrl = $"chat:{userId}",
+                CreatedAt = DateTime.UtcNow
+            };
+            _context.Notifications.Add(msgNotif);
+
             await _context.SaveChangesAsync();
 
             var messageDto = new
             {
                 id = chatMessage.Id,
                 auctionId = chatMessage.AuctionId,
+                auctionTitle = auction?.Title ?? "Direct User Message",
                 senderId = chatMessage.SenderId,
+                senderName = sender.Name,
                 receiverId = chatMessage.ReceiverId,
+                receiverName = receiver.Name,
                 text = chatMessage.Text,
                 fileUrl = chatMessage.FileUrl,
                 audioUrl = chatMessage.AudioUrl,
                 videoUrl = chatMessage.VideoUrl,
                 createdAt = chatMessage.CreatedAt,
-                isRead = chatMessage.IsRead,
-                senderName = User.FindFirst(ClaimTypes.Name)?.Value ?? "User"
+                isRead = chatMessage.IsRead
             };
 
-            // Broadcast message via SignalR to both recipient and sender User Groups
             await _hubContext.Clients.Group($"User_{receiverId}").SendAsync("ReceiveMessage", messageDto);
             await _hubContext.Clients.Group($"User_{userId}").SendAsync("ReceiveMessage", messageDto);
+            await _hubContext.Clients.Group($"User_{receiverId}").SendAsync("ReceiveNotification", new
+            {
+                id = msgNotif.Id,
+                type = msgNotif.Type,
+                title = msgNotif.Title,
+                message = msgNotif.Message,
+                actionUrl = msgNotif.ActionUrl,
+                senderId = userId,
+                senderName = sender.Name,
+                auctionId = chatMessage.AuctionId,
+                createdAt = msgNotif.CreatedAt
+            });
 
             return Ok(messageDto);
         }
+
+        private static readonly HashSet<string> AllowedImageExts = new(StringComparer.OrdinalIgnoreCase) { "jpg", "jpeg", "png", "webp", "gif" };
+        private static readonly HashSet<string> AllowedAudioExts = new(StringComparer.OrdinalIgnoreCase) { "webm", "ogg", "mp3", "wav", "m4a" };
+        private static readonly HashSet<string> AllowedVideoExts = new(StringComparer.OrdinalIgnoreCase) { "mp4", "webm", "mov" };
 
         private async Task<string?> SaveBase64File(string base64Data, string fileType)
         {
@@ -324,10 +454,24 @@ namespace Backend.Controllers
             var match = Regex.Match(base64Data, regex);
             if (!match.Success) return null;
 
-            var ext = match.Groups["ext"].Value;
+            var ext = match.Groups["ext"].Value.ToLowerInvariant();
+            var allowed = fileType == "image" ? AllowedImageExts : fileType == "audio" ? AllowedAudioExts : AllowedVideoExts;
+            if (!allowed.Contains(ext)) return null;
+
             if (ext == "jpeg") ext = "jpg";
             var data = match.Groups["data"].Value;
-            var bytes = Convert.FromBase64String(data);
+
+            int maxBytes = fileType == "image" ? 5 * 1024 * 1024 : fileType == "audio" ? 10 * 1024 * 1024 : 25 * 1024 * 1024;
+            byte[] bytes;
+            try
+            {
+                bytes = Convert.FromBase64String(data);
+            }
+            catch
+            {
+                return null;
+            }
+            if (bytes.Length == 0 || bytes.Length > maxBytes) return null;
 
             var filename = $"{DateTime.UtcNow.Ticks}_{Guid.NewGuid().ToString("N")[..8]}.{ext}";
             var folderPath = Path.Combine(Directory.GetCurrentDirectory(), "uploads");
@@ -405,6 +549,32 @@ namespace Backend.Controllers
             return Ok(new { message = "Message deleted successfully.", messageId = id });
         }
 
+        [HttpDelete("direct/{otherPartyId}")]
+        public async Task<IActionResult> DeleteDirectChat(int otherPartyId)
+        {
+            var userIdString = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            if (string.IsNullOrEmpty(userIdString) || !int.TryParse(userIdString, out int userId))
+            {
+                return Unauthorized(new { error = "Not authorized." });
+            }
+
+            var sessionMessages = await _context.ChatMessages
+                .Where(m => (m.SenderId == userId && m.ReceiverId == otherPartyId) ||
+                            (m.SenderId == otherPartyId && m.ReceiverId == userId))
+                .ToListAsync();
+
+            if (sessionMessages.Any())
+            {
+                _context.ChatMessages.RemoveRange(sessionMessages);
+                await _context.SaveChangesAsync();
+            }
+
+            await _hubContext.Clients.Group($"User_{otherPartyId}").SendAsync("SessionCleared", new { otherPartyId = userId });
+            await _hubContext.Clients.Group($"User_{userId}").SendAsync("SessionCleared", new { otherPartyId });
+
+            return Ok(new { message = "Entire chat history cleared successfully." });
+        }
+
         [HttpDelete("session/{auctionId}")]
         public async Task<IActionResult> DeleteWholeChat(int auctionId, [FromQuery] int? otherPartyId)
         {
@@ -414,43 +584,23 @@ namespace Backend.Controllers
                 return Unauthorized(new { error = "Not authorized." });
             }
 
-            var auction = await _context.Auctions.FindAsync(auctionId);
-            if (auction == null)
+            int targetOtherPartyId = otherPartyId ?? 0;
+            if (targetOtherPartyId <= 0)
             {
-                return NotFound(new { error = "Auction not found." });
-            }
+                var auction = await _context.Auctions.FindAsync(auctionId);
+                if (auction == null)
+                {
+                    return NotFound(new { error = "Auction not found." });
+                }
 
-            int targetOtherPartyId = 0;
-            if (auction.SellerId == userId)
-            {
-                if (otherPartyId == null || otherPartyId.Value <= 0)
+                if (auction.SellerId == userId)
                 {
                     return BadRequest(new { error = "Sellers must specify otherPartyId to clear a specific chat session." });
                 }
-                targetOtherPartyId = otherPartyId.Value;
-            }
-            else
-            {
                 targetOtherPartyId = auction.SellerId;
             }
 
-            var sessionMessages = await _context.ChatMessages
-                .Where(m => m.AuctionId == auctionId &&
-                           ((m.SenderId == userId && m.ReceiverId == targetOtherPartyId) ||
-                            (m.SenderId == targetOtherPartyId && m.ReceiverId == userId)))
-                .ToListAsync();
-
-            if (sessionMessages.Any())
-            {
-                _context.ChatMessages.RemoveRange(sessionMessages);
-                await _context.SaveChangesAsync();
-            }
-
-            var clearDto = new { auctionId = auctionId, otherPartyId = targetOtherPartyId };
-            await _hubContext.Clients.Group($"User_{targetOtherPartyId}").SendAsync("SessionCleared", new { auctionId = auctionId, otherPartyId = userId });
-            await _hubContext.Clients.Group($"User_{userId}").SendAsync("SessionCleared", clearDto);
-
-            return Ok(new { message = "Entire chat history cleared successfully." });
+            return await DeleteDirectChat(targetOtherPartyId);
         }
     }
 }

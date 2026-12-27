@@ -24,6 +24,8 @@ namespace Backend.Data
         public DbSet<Review> Reviews { get; set; } = null!;
         public DbSet<ProductImage> ProductImages { get; set; } = null!;
         public DbSet<AutoBid> AutoBids { get; set; } = null!;
+        public DbSet<AuctionLike> AuctionLikes { get; set; } = null!;
+        public DbSet<AuctionView> AuctionViews { get; set; } = null!;
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -57,7 +59,8 @@ namespace Backend.Data
                 .HasOne(m => m.Auction)
                 .WithMany()
                 .HasForeignKey(m => m.AuctionId)
-                .OnDelete(DeleteBehavior.Cascade);
+                .IsRequired(false)
+                .OnDelete(DeleteBehavior.SetNull);
 
             modelBuilder.Entity<ChatMessage>()
                 .HasOne(m => m.Sender)
@@ -181,12 +184,47 @@ namespace Backend.Data
                 .HasForeignKey(ab => ab.BidderId)
                 .OnDelete(DeleteBehavior.Cascade);
 
+            // AuctionLike
+            modelBuilder.Entity<AuctionLike>()
+                .HasOne(l => l.Auction)
+                .WithMany()
+                .HasForeignKey(l => l.AuctionId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            modelBuilder.Entity<AuctionLike>()
+                .HasOne(l => l.User)
+                .WithMany()
+                .HasForeignKey(l => l.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            modelBuilder.Entity<AuctionLike>()
+                .HasIndex(l => new { l.AuctionId, l.UserId })
+                .IsUnique();
+
+            // AuctionView
+            modelBuilder.Entity<AuctionView>()
+                .HasOne(v => v.Auction)
+                .WithMany()
+                .HasForeignKey(v => v.AuctionId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            modelBuilder.Entity<AuctionView>()
+                .HasOne(v => v.User)
+                .WithMany()
+                .HasForeignKey(v => v.UserId)
+                .IsRequired(false)
+                .OnDelete(DeleteBehavior.SetNull);
+
+            modelBuilder.Entity<AuctionView>()
+                .HasIndex(v => new { v.AuctionId, v.ViewerKey })
+                .IsUnique();
+
             // Seed default Admin User (which is verified by default)
             var adminUser = new User
             {
                 Id = 1,
                 Name = "AELAM Admin",
-                Email = "admin@aelam.local",
+                Email = "aelamapplication@gmail.com",
                 PhoneNumber = "1234567890",
                 Role = "admin",
                 CreatedAt = new System.DateTime(2026, 1, 1, 0, 0, 0, System.DateTimeKind.Utc),

@@ -1,104 +1,93 @@
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace Backend.Hubs
 {
     public static class LiveStreamStore
     {
-        private static readonly ConcurrentDictionary<string, HashSet<string>> _likes = new();
-        private static readonly ConcurrentDictionary<string, HashSet<string>> _viewers = new();
+        // Per-auction sharded concurrent sets (no global lock across rooms)
+        private static readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _likes = new();
+        private static readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _viewers = new();
+        private static readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _connToRooms = new();
         private static readonly ConcurrentDictionary<string, List<object>> _comments = new();
-        private static readonly object _lock = new();
 
         public static int AddLike(string auctionId, string userId)
         {
-            lock (_lock)
-            {
-                if (!_likes.TryGetValue(auctionId, out var set))
-                {
-                    set = new HashSet<string>();
-                    _likes[auctionId] = set;
-                }
-                set.Add(userId);
-                return set.Count;
-            }
+            var set = _likes.GetOrAdd(auctionId, _ => new ConcurrentDictionary<string, byte>());
+            set.TryAdd(userId, 0);
+            return set.Count;
         }
 
         public static int GetLikes(string auctionId)
         {
-            lock (_lock)
-            {
-                if (_likes.TryGetValue(auctionId, out var set)) return set.Count;
-                return 0;
-            }
+            return _likes.TryGetValue(auctionId, out var set) ? set.Count : 0;
+        }
+
+        public static void SyncLikes(string auctionId, IEnumerable<string> userIds)
+        {
+            var dict = new ConcurrentDictionary<string, byte>();
+            foreach (var uid in userIds) dict.TryAdd(uid, 0);
+            _likes[auctionId] = dict;
         }
 
         public static int AddViewer(string auctionId, string connectionId)
         {
-            lock (_lock)
-            {
-                if (!_viewers.TryGetValue(auctionId, out var set))
-                {
-                    set = new HashSet<string>();
-                    _viewers[auctionId] = set;
-                }
-                set.Add(connectionId);
-                return set.Count;
-            }
+            var roomSet = _viewers.GetOrAdd(auctionId, _ => new ConcurrentDictionary<string, byte>());
+            roomSet.TryAdd(connectionId, 0);
+            var connRooms = _connToRooms.GetOrAdd(connectionId, _ => new ConcurrentDictionary<string, byte>());
+            connRooms.TryAdd(auctionId, 0);
+            return roomSet.Count;
         }
 
         public static int RemoveViewer(string auctionId, string connectionId)
         {
-            lock (_lock)
+            if (_connToRooms.TryGetValue(connectionId, out var connRooms))
             {
-                if (_viewers.TryGetValue(auctionId, out var set))
-                {
-                    set.Remove(connectionId);
-                    return set.Count;
-                }
-                return 0;
+                connRooms.TryRemove(auctionId, out _);
+                if (connRooms.IsEmpty) _connToRooms.TryRemove(connectionId, out _);
             }
+
+            if (_viewers.TryGetValue(auctionId, out var roomSet))
+            {
+                roomSet.TryRemove(connectionId, out _);
+                return roomSet.Count;
+            }
+            return 0;
         }
 
         public static int GetViewerCount(string auctionId)
         {
-            lock (_lock)
-            {
-                if (_viewers.TryGetValue(auctionId, out var set)) return set.Count;
-                return 0;
-            }
+            return _viewers.TryGetValue(auctionId, out var set) ? set.Count : 0;
         }
 
         public static void AddComment(string auctionId, object commentObj)
         {
-            lock (_lock)
+            var list = _comments.GetOrAdd(auctionId, _ => new List<object>());
+            lock (list)
             {
-                if (!_comments.TryGetValue(auctionId, out var list))
-                {
-                    list = new List<object>();
-                    _comments[auctionId] = list;
-                }
                 list.Add(commentObj);
+                if (list.Count > 200) list.RemoveAt(0);
             }
         }
 
         public static List<object> GetCommentHistory(string auctionId)
         {
-            lock (_lock)
+            if (_comments.TryGetValue(auctionId, out var list))
             {
-                if (_comments.TryGetValue(auctionId, out var list))
+                lock (list)
                 {
                     return new List<object>(list);
                 }
-                return new List<object>();
             }
+            return new List<object>();
         }
 
         public static void DeleteComment(string auctionId, string commentId)
         {
-            lock (_lock)
+            if (_comments.TryGetValue(auctionId, out var list))
             {
-                if (_comments.TryGetValue(auctionId, out var list))
+                lock (list)
                 {
                     list.RemoveAll(c =>
                     {
@@ -112,14 +101,13 @@ namespace Backend.Hubs
         public static List<KeyValuePair<string, int>> RemoveConnectionFromAllRooms(string connectionId)
         {
             var results = new List<KeyValuePair<string, int>>();
-            lock (_lock)
+            if (_connToRooms.TryRemove(connectionId, out var rooms))
             {
-                foreach (var kv in _viewers)
+                foreach (var roomId in rooms.Keys)
                 {
-                    if (kv.Value.Contains(connectionId))
+                    if (_viewers.TryGetValue(roomId, out var roomSet) && roomSet.TryRemove(connectionId, out _))
                     {
-                        kv.Value.Remove(connectionId);
-                        results.Add(new KeyValuePair<string, int>(kv.Key, kv.Value.Count));
+                        results.Add(new KeyValuePair<string, int>(roomId, roomSet.Count));
                     }
                 }
             }

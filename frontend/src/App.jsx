@@ -20,6 +20,7 @@ import {
   Lock,
   ChevronRight,
   ChevronLeft,
+  ChevronDown,
 
   TrendingUp,
   FileText,
@@ -53,6 +54,7 @@ import {
   Search,
   Wifi
 } from "lucide-react";
+import { AelamXmppClient } from "./xmppClient";
 
 
 const API_URL = typeof window !== "undefined" && window.location.hostname 
@@ -738,8 +740,8 @@ const AIBotWidget = ({ activeAuction, onFillBid, auctionsCount, token, onNavigat
   );
 };
 
-// AuctionCard component with live ticking countdown timer, bid flash effect, and map location parsing
-const AuctionCard = ({ auction, onBid, onHistory, currentUser, onApprove, onReject, onRemove, onAuthRedirect, onMessageSeller, onExtend, auctionComments, onAddComment, onNavigateToProfile, isWishlisted, onToggleWishlist, onPreviewImage }) => {
+// AuctionCard component with live ticking countdown timer, bid flash effect, real views/likes, and map location parsing
+const AuctionCard = ({ auction, onBid, onHistory, currentUser, onApprove, onReject, onRemove, onAuthRedirect, onMessageSeller, onExtend, auctionComments, onAddComment, onNavigateToProfile, isWishlisted, onToggleWishlist, onPreviewImage, onLike }) => {
 
   const [timeLeft, setTimeLeft] = useState("");
   const [isEnded, setIsEnded] = useState(false);
@@ -807,12 +809,40 @@ const AuctionCard = ({ auction, onBid, onHistory, currentUser, onApprove, onReje
           {isEnded && auction.status === "live" ? "ended" : auction.status}
         </span>
         {auction.suspicious && <span className="card-flag-overlay flag-suspicious">suspicious</span>}
-        
-        {isLive && (
-          <span className="badge" style={{ position: "absolute", bottom: "10px", left: "10px", background: "rgba(0,0,0,0.75)", color: "#10b981", fontSize: "11px", display: "inline-flex", alignItems: "center", gap: "4px", zIndex: 10, backdropFilter: "blur(6px)" }}>
-            <Eye size={12} color="var(--accent-cyan)" /> {auction.viewerCount || 0} watching
+
+        <div style={{ position: "absolute", bottom: "10px", left: "10px", display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap", zIndex: 10 }}>
+          <span className="badge" style={{ background: "rgba(0,0,0,0.75)", color: "#e2e8f0", fontSize: "11px", display: "inline-flex", alignItems: "center", gap: "4px", backdropFilter: "blur(6px)" }}>
+            <Eye size={12} color="var(--accent-cyan)" /> {auction.viewCount || 0} views
           </span>
-        )}
+          {isLive && (auction.viewerCount || 0) > 0 && (
+            <span className="badge" style={{ background: "rgba(16, 185, 129, 0.85)", color: "white", fontSize: "11px", display: "inline-flex", alignItems: "center", gap: "4px", backdropFilter: "blur(6px)" }}>
+              • {auction.viewerCount} watching
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (onLike) onLike(auction);
+              else if (onAuthRedirect) onAuthRedirect();
+            }}
+            className="badge"
+            style={{
+              background: auction.isLiked ? "rgba(59, 130, 246, 0.88)" : "rgba(0,0,0,0.75)",
+              color: "white",
+              fontSize: "11px",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "4px",
+              border: "none",
+              cursor: "pointer",
+              backdropFilter: "blur(6px)"
+            }}
+            title={auction.isLiked ? "Unlike listing" : "Like listing"}
+          >
+            <ThumbsUp size={12} /> {auction.likeCount ?? auction.likesCount ?? 0}
+          </button>
+        </div>
         
         {/* Wishlist Heart Floating Overlay Button */}
         {onToggleWishlist && (
@@ -1530,62 +1560,101 @@ export default function App() {
   const [bidAmount, setBidAmount] = useState(0);
   const [bidError, setBidError] = useState("");
 
-  // Safe camera & mic access helper across browsers & HTTP IP addresses
-  const getSafeMediaStream = async (constraints = { video: true, audio: true }) => {
-    if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
-      return await navigator.mediaDevices.getUserMedia(constraints);
+  // Safe camera & mic access helper across browsers, HTTP IPs, and devices without a microphone
+  const getSafeMediaStream = async (constraints = { video: { facingMode: "user" }, audio: true }) => {
+    const requestMedia = async (c) => {
+      if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function") {
+        return await navigator.mediaDevices.getUserMedia(c);
+      }
+      const legacyGetUserMedia = navigator.getUserMedia || navigator.webkitGetUserMedia || navigator.mozGetUserMedia || navigator.msGetUserMedia;
+      if (legacyGetUserMedia) {
+        return await new Promise((resolve, reject) => {
+          legacyGetUserMedia.call(navigator, c, resolve, reject);
+        });
+      }
+      throw new Error("Camera API blocked on HTTP IP. Open http://localhost:5173 (or HTTPS), or allow this origin in chrome://flags/#unsafely-treat-insecure-origin-as-secure");
+    };
+
+    try {
+      return await requestMedia(constraints);
+    } catch (err) {
+      // Fallback to video-only if mic is missing or denied
+      if (constraints?.audio) {
+        try {
+          return await requestMedia({ video: constraints.video || true, audio: false });
+        } catch {
+          throw err;
+        }
+      }
+      throw err;
     }
-    const legacyGetUserMedia = navigator.getUserMedia || navigator.webkitGetUserMedia || navigator.mozGetUserMedia || navigator.msGetUserMedia;
-    if (legacyGetUserMedia) {
-      return new Promise((resolve, reject) => {
-        legacyGetUserMedia.call(navigator, constraints, resolve, reject);
-      });
-    }
-    throw new Error("Camera API is restricted on HTTP IP addresses by browser security policy. Please access via http://localhost:5173 or enable chrome://flags/#unsafely-treat-insecure-origin-as-secure");
   };
 
   useEffect(() => {
-    let simInterval = null;
-    if (currentView === "live" && activeLiveStreamId && activeLiveStreamProduct) {
-      const isHost = String(activeLiveStreamProduct?.sellerId) === String(user?.id);
-      if (isHost) {
-        getSafeMediaStream({ video: true, audio: true })
-          .then(stream => {
-            localStreamRef.current = stream;
-            setLocalStream(stream);
-            if (liveVideoRef.current) {
-              liveVideoRef.current.srcObject = stream;
-              liveVideoRef.current.play().catch(e => console.warn("Live video play error:", e));
-            }
-            setIsStreaming(true);
-            if (liveStreamHubRef.current && liveStreamHubRef.current.state === "Connected") {
-              liveStreamHubRef.current.invoke("StartStream", String(activeLiveStreamId)).catch(console.error);
-              liveStreamHubRef.current.invoke("JoinRoom", String(activeLiveStreamId)).catch(console.error);
-            }
-            if (hubConnectionRef.current && hubConnectionRef.current.state === "Connected") {
-              hubConnectionRef.current.invoke("JoinAuctionChat", Number(activeLiveStreamId)).catch(console.error);
-            }
-          })
-          .catch(err => {
-            console.error("Failed to access camera/microphone:", err);
-            showToast("⚠️ " + (err.message || "Camera access rejected or blocked on HTTP IP."));
-          });
-      }
-    } else {
-      if (localStream) {
-        localStream.getTracks().forEach(track => track.stop());
-        setLocalStream(null);
-      }
+    let cancelled = false;
+    const isHost = currentView === "live" && activeLiveStreamId && activeLiveStreamProduct &&
+      String(activeLiveStreamProduct?.sellerId) === String(user?.id);
+
+    if (isHost) {
+      setRtcError("");
+      getSafeMediaStream({ video: true, audio: true })
+        .then(stream => {
+          if (cancelled) {
+            stream.getTracks().forEach(track => track.stop());
+            return;
+          }
+          if (localStreamRef.current) {
+            localStreamRef.current.getTracks().forEach(track => track.stop());
+          }
+          localStreamRef.current = stream;
+          setLocalStream(stream);
+          if (liveVideoRef.current) {
+            liveVideoRef.current.srcObject = stream;
+            liveVideoRef.current.play().catch(e => console.warn("Live video play error:", e));
+          }
+          setIsStreaming(true);
+          if (liveStreamHubRef.current && liveStreamHubRef.current.state === "Connected") {
+            liveStreamHubRef.current.invoke("StartStream", String(activeLiveStreamId)).catch(console.error);
+            liveStreamHubRef.current.invoke("JoinRoom", String(activeLiveStreamId)).catch(console.error);
+          }
+          if (hubConnectionRef.current && hubConnectionRef.current.state === "Connected") {
+            hubConnectionRef.current.invoke("JoinAuctionChat", Number(activeLiveStreamId)).catch(console.error);
+          }
+        })
+        .catch(err => {
+          if (cancelled) return;
+          console.error("Failed to access camera/microphone:", err);
+          const msg = err?.name === "NotAllowedError"
+            ? "Camera permission denied. Allow camera access in your browser address bar."
+            : err?.name === "NotFoundError"
+              ? "No camera device found on this computer."
+              : (err?.message || "Camera access failed.");
+          setRtcError(msg);
+          showToast(msg);
+        });
+    } else if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach(track => track.stop());
+      localStreamRef.current = null;
+      setLocalStream(null);
+      setIsStreaming(false);
     }
+
     return () => {
-      if (localStream) {
-        localStream.getTracks().forEach(track => track.stop());
-      }
-      if (simInterval) {
-        clearInterval(simInterval);
+      cancelled = true;
+      if (localStreamRef.current && !isHost) {
+        localStreamRef.current.getTracks().forEach(track => track.stop());
+        localStreamRef.current = null;
       }
     };
-  }, [currentView, activeLiveStreamId, activeLiveStreamProduct, user?.id]);
+  }, [currentView, activeLiveStreamId, activeLiveStreamProduct?.id, activeLiveStreamProduct?.sellerId, user?.id]);
+
+  // Keep local camera stream bound to the <video> element after re-renders
+  useEffect(() => {
+    if (liveVideoRef.current && localStream && liveVideoRef.current.srcObject !== localStream) {
+      liveVideoRef.current.srcObject = localStream;
+      liveVideoRef.current.play().catch(() => {});
+    }
+  }, [localStream, currentView, activeLiveStreamId]);
 
   // WebRTC LiveStream Hub connection
   useEffect(() => {
@@ -1898,6 +1967,10 @@ export default function App() {
   const [settingsNewPass, setSettingsNewPass] = useState("");
   const [settingsMessage, setSettingsMessage] = useState({ text: "", isError: false });
   const [passwordHistory, setPasswordHistory] = useState([]);
+  const [deactivatePassword, setDeactivatePassword] = useState("");
+  const [deactivateConfirmOpen, setDeactivateConfirmOpen] = useState(false);
+  const [deactivateLoading, setDeactivateLoading] = useState(false);
+  const [deactivateMessage, setDeactivateMessage] = useState({ text: "", isError: false });
 
   const [profileName, setProfileName] = useState("");
   const [profilePhone, setProfilePhone] = useState("");
@@ -1914,8 +1987,24 @@ export default function App() {
   const [activeSession, setActiveSession] = useState(null);
   const [chatMessages, setChatMessages] = useState([]);
   const [chatText, setChatText] = useState("");
+  const [chatUserSearchQuery, setChatUserSearchQuery] = useState("");
+  const [chatDirectoryUsers, setChatDirectoryUsers] = useState([]);
+  const [showChatUserDropdown, setShowChatUserDropdown] = useState(false);
   const [notifications, setNotifications] = useState([]);
   const [showNotifications, setShowNotifications] = useState(false);
+  const [xmppStatus, setXmppStatus] = useState("disconnected");
+  const xmppClientRef = useRef(null);
+
+  // Real Platform Stats from MySQL
+  const [platformStats, setPlatformStats] = useState({
+    liveAuctionsCount: 0,
+    activeTradersCount: 0,
+    totalBidsCount: 0,
+    totalViewsCount: 0,
+    totalLikesCount: 0,
+    onlineUsersCount: 0,
+    latencyMs: null
+  });
 
   // Mobile drawer and real-time popups states
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -2073,14 +2162,105 @@ export default function App() {
     }
   }, [token]);
 
-  // Fetch auctions
+  // Fetch auctions (with optional auth token so sellers see their queue and real isLiked state)
   const loadAuctions = () => {
-    fetch(`${API_URL}/api/auctions`)
+    fetch(`${API_URL}/api/auctions`, {
+      headers: token ? { "Authorization": `Bearer ${token}` } : {}
+    })
       .then((res) => res.json())
       .then((data) => {
-        setAuctions(data.auctions || []);
+        const list = data.auctions || [];
+        setAuctions(list);
+        const likedIds = list.filter((a) => a.isLiked).map((a) => Number(a.id));
+        setUserLikedStreams(new Set(likedIds));
       })
       .catch((err) => console.error("Error loading auctions:", err));
+  };
+
+  // Fetch real platform statistics & measure actual API response latency
+  const loadPlatformStats = async () => {
+    const start = performance.now();
+    try {
+      const res = await fetch(`${API_URL}/api/auctions/stats`);
+      if (res.ok) {
+        const data = await res.json();
+        const elapsed = Math.max(1, Math.round(performance.now() - start));
+        setPlatformStats({ ...data, latencyMs: elapsed });
+      }
+    } catch (err) {
+      console.error("Error loading platform stats:", err);
+    }
+  };
+
+  // Fetch persisted user notifications
+  const loadNotifications = async () => {
+    if (!token) return;
+    try {
+      const res = await fetch(`${API_URL}/api/notifications`, {
+        headers: { "Authorization": `Bearer ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setNotifications(data.notifications || []);
+      }
+    } catch (err) {
+      console.error("Error loading notifications:", err);
+    }
+  };
+
+  // Record unique view on an auction in MySQL
+  const recordAuctionView = async (auctionId) => {
+    if (!auctionId) return;
+    let visitorKey = localStorage.getItem("aelam_visitor_key");
+    if (!visitorKey) {
+      visitorKey = `v_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      localStorage.setItem("aelam_visitor_key", visitorKey);
+    }
+    try {
+      const res = await fetch(`${API_URL}/api/auctions/${auctionId}/view?visitorKey=${encodeURIComponent(visitorKey)}`, {
+        method: "POST",
+        headers: token ? { "Authorization": `Bearer ${token}` } : {}
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setAuctions((prev) => prev.map((a) => a.id === auctionId ? { ...a, viewCount: data.viewCount } : a));
+      }
+    } catch (err) {
+      console.error("Error recording view:", err);
+    }
+  };
+
+  // Toggle unique persisted Like on an auction
+  const handleToggleAuctionLike = async (auction) => {
+    if (!auction) return;
+    if (!token) {
+      triggerAuthWindow();
+      return;
+    }
+    try {
+      const res = await fetch(`${API_URL}/api/auctions/${auction.id}/like`, {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setAuctions((prev) => prev.map((a) =>
+          a.id === auction.id ? { ...a, likeCount: data.likeCount, likesCount: data.likeCount, isLiked: data.isLiked } : a
+        ));
+        if (activeLiveStreamId === auction.id) {
+          setLiveLikes(data.likeCount);
+          setActiveLiveStreamProduct((prev) => prev ? { ...prev, likeCount: data.likeCount, isLiked: data.isLiked } : prev);
+        }
+        setUserLikedStreams((prev) => {
+          const next = new Set(prev);
+          if (data.isLiked) next.add(auction.id);
+          else next.delete(auction.id);
+          return next;
+        });
+      }
+    } catch (err) {
+      console.error("Error toggling like:", err);
+    }
   };
 
   // Fetch ML Recommendations for bidder dashboard
@@ -2144,20 +2324,21 @@ export default function App() {
 
     // Resolve identifier (ID, object, or username string)
     const resolvedId = typeof userId === 'object' ? (userId.id || userId.userId) : userId;
+    const matchedSeller = auctions.find((a) => a.sellerId === Number(resolvedId) && a.seller)?.seller;
     const resolvedName = typeof userId === 'object' 
       ? userId.name 
       : (typeof userId === 'string' && isNaN(Number(userId))) 
         ? userId 
-        : `Trader #${resolvedId}`;
+        : (matchedSeller || "Loading...");
 
     const fallbackUser = (user && (user.id === resolvedId || user.name === resolvedName))
       ? user
       : { id: resolvedId, name: resolvedName, role: "user" };
 
-    // Instantly show profile modal with fallback values
+    // Instantly show profile modal without fake placeholder stats
     setViewProfileUser(fallbackUser);
-    setProfileDetails({ bio: "📦 Official AELAM Verified Marketplace Trader • Real-time Digital Bidding Floor #aelam", isPrivate: false, avatarUrl: "", coverUrl: "" });
-    setProfileStats({ followers: 38, following: 14 });
+    setProfileDetails({ bio: "", isPrivate: false, avatarUrl: "", coverUrl: "" });
+    setProfileStats({ followers: 0, following: 0, totalProducts: 0, soldProducts: 0, activeAuctions: 0 });
     setProfileAuctions(auctions.filter(a => a.sellerId === resolvedId || a.seller === resolvedName));
 
     try {
@@ -2524,19 +2705,32 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
     showToast("Live session transcript downloaded!");
   };
 
+  const activeSessionRef = useRef(activeSession);
+  const auctionsRef = useRef(auctions);
+  const activeLiveStreamIdRef = useRef(activeLiveStreamId);
+
+  useEffect(() => { activeSessionRef.current = activeSession; }, [activeSession]);
+  useEffect(() => { auctionsRef.current = auctions; }, [auctions]);
+  useEffect(() => { activeLiveStreamIdRef.current = activeLiveStreamId; }, [activeLiveStreamId]);
+
   useEffect(() => {
     loadAuctions();
-    if (token) loadWonAuctions();
+    loadPlatformStats();
+    if (token) {
+      loadWonAuctions();
+      loadNotifications();
+    }
     const interval = setInterval(() => {
       loadAuctions();
+      loadPlatformStats();
       if (token) loadWonAuctions();
-    }, 15000);
+    }, 45000);
     return () => clearInterval(interval);
   }, [token]);
 
-  // Connect SignalR
+  // Connect SignalR once per authenticated user session (never reconnect on state/chat/auction updates)
   useEffect(() => {
-    if (!token || !user) {
+    if (!token || !user?.id) {
       if (hubConnectionRef.current) {
         hubConnectionRef.current.stop();
         hubConnectionRef.current = null;
@@ -2553,7 +2747,7 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
       .build();
 
     connection.on("ReceiveBid", (data) => {
-      const matchedAuction = auctions.find((a) => a.id === data.auctionId);
+      const matchedAuction = auctionsRef.current.find((a) => a.id === data.auctionId);
       const title = matchedAuction ? matchedAuction.title : "Asset";
 
       // Append new bid to Bidding Floor Stream log
@@ -2567,32 +2761,86 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
           time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
         },
         ...prev
-      ].slice(0, 15)); // Keep last 15 actions
+      ].slice(0, 15));
 
       setAuctions((prev) =>
         prev.map((a) =>
           a.id === data.auctionId
-            ? { ...a, currentBid: data.amount, bidCount: a.bidCount + 1 }
+            ? {
+                ...a,
+                currentBid: data.amount,
+                bidCount: data.bidCount !== undefined ? data.bidCount : (a.bidCount + 1)
+              }
             : a
         )
       );
+      loadPlatformStats();
       showToast(`New Bid on ${title}: ${formatCurrency(data.amount)} by ${data.bidder}`);
     });
 
-    connection.on("AuctionCreated", (data) => {
+    // Real-time Views / Likes / Active Watchers sync across all clients
+    connection.on("AuctionEngagementUpdated", (data) => {
+      if (!data || !data.auctionId) return;
+      setAuctions((prev) =>
+        prev.map((a) => {
+          if (a.id !== data.auctionId) return a;
+          return {
+            ...a,
+            viewCount: data.viewCount !== undefined ? data.viewCount : a.viewCount,
+            likeCount: data.likeCount !== undefined ? data.likeCount : a.likeCount,
+            likesCount: data.likeCount !== undefined ? data.likeCount : a.likesCount,
+            viewerCount: data.viewerCount !== undefined ? data.viewerCount : a.viewerCount
+          };
+        })
+      );
+      if (activeLiveStreamIdRef.current === data.auctionId) {
+        if (data.likeCount !== undefined) setLiveLikes(data.likeCount);
+        if (data.viewerCount !== undefined) setLiveViewers(data.viewerCount);
+      }
+    });
+
+    // eBay-style secure workflow: Only admins receive pending upload notifications
+    connection.on("AdminPendingListing", (data) => {
       loadAuctions();
-      // Render the left-corner popup notification card when a new item is uploaded
       setLiveUploadAlert({
-        title: "New Bidding listing Posted",
-        body: `"${data.title}" under "${data.category}" was uploaded to the floor by ${data.seller}!`
+        title: data.suspicious ? "⚠️ Suspicious Listing Flagged" : "📋 New Listing Pending Approval",
+        body: `"${data.title}" (${data.category}) by ${data.seller} awaits moderation review.`
       });
     });
 
+    // Seller gets personal confirmation only
+    connection.on("ListingSubmitted", () => {
+      loadAuctions();
+    });
+
+    // Buyers are notified ONLY AFTER Admin approves the listing live
     connection.on("AdminAction", (data) => {
       loadAuctions();
-      showToast(`Moderator updated listing status to: ${data.status}`);
-      if (data.status === "ended") {
+      loadPlatformStats();
+      if (data.status === "live") {
+        setLiveUploadAlert({
+          title: "🔴 New Verified Listing Live",
+          body: data.title
+            ? `"${data.title}" (${data.category || "Auction"}) by ${data.seller || "Seller"} is now live on the bidding floor!`
+            : "An admin-approved listing is now live on the bidding floor!"
+        });
+      } else if (data.status === "ended") {
         loadChatSessions();
+        loadWonAuctions();
+      } else if (user?.role === "admin" || user?.role === "user") {
+        showToast(`Listing status updated to: ${data.status}`);
+      }
+    });
+
+    // Persisted & real-time in-app notifications (bids, outbids, approvals, messages, wins)
+    connection.on("ReceiveNotification", (notif) => {
+      if (!notif) return;
+      setNotifications((prev) => {
+        if (prev.some((n) => n.id === notif.id)) return prev;
+        return [notif, ...prev];
+      });
+      if (notif.title) {
+        showToast(notif.title);
       }
     });
 
@@ -2606,7 +2854,7 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
         };
       });
       // Also update live comments if currently watching this auction
-      if (activeLiveStreamId === data.auctionId) {
+      if (activeLiveStreamIdRef.current === data.auctionId) {
         setLiveComments(prev => {
           if (prev.some(c => (data.id && c.id === data.id) || (c.sender === data.sender && c.text === data.text))) return prev;
           return [...prev, { id: data.id, sender: data.sender, text: data.text }];
@@ -2628,30 +2876,58 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
     });
 
     connection.on("ReceiveMessage", (msg) => {
-      if (activeSession && activeSession.auctionId === msg.auctionId) {
-        setChatMessages((prev) => [...prev, msg]);
+      const peerId = msg.senderId === user.id ? msg.receiverId : msg.senderId;
+      const peerName = msg.senderId === user.id ? (msg.receiverName || "User") : (msg.senderName || "User");
+      const preview = msg.text || (msg.fileUrl ? "[Photo]" : (msg.audioUrl ? "[Voice Message]" : "[Video]"));
+      const currentSess = activeSessionRef.current;
+      const isCurrentThread = currentSess && currentSess.otherPartyId === peerId;
+
+      if (isCurrentThread) {
+        setChatMessages((prev) => {
+          if (prev.some((m) => m.id === msg.id)) return prev;
+          return [...prev, msg];
+        });
         setTimeout(() => {
           chatFeedEndRef.current?.scrollIntoView({ behavior: "smooth" });
         }, 100);
-      } else {
-        setNotifications((prev) => [
+      }
+
+      setChatSessions((prev) => {
+        const exists = prev.some((s) => s.otherPartyId === peerId);
+        if (exists) {
+          const updated = prev.map((s) =>
+            s.otherPartyId === peerId
+              ? {
+                  ...s,
+                  otherPartyName: peerName || s.otherPartyName,
+                  auctionId: msg.auctionId || s.auctionId,
+                  auctionTitle: msg.auctionTitle || s.auctionTitle,
+                  lastMessageText: preview,
+                  lastMessageTime: msg.createdAt,
+                  unreadCount: isCurrentThread || msg.senderId === user.id ? 0 : (s.unreadCount || 0) + 1
+                }
+              : s
+          );
+          return updated.sort((a, b) => new Date(b.lastMessageTime || 0) - new Date(a.lastMessageTime || 0));
+        }
+        return [
           {
-            id: msg.id,
-            auctionId: msg.auctionId,
-            senderName: msg.senderName,
-            text: msg.text || (msg.fileUrl ? "Sent a photo" : (msg.audioUrl ? "Sent a voice message" : "Sent a video")),
-            time: new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            id: `chat_user_${peerId}`,
+            auctionId: msg.auctionId || null,
+            auctionTitle: msg.auctionTitle || "Direct User Message",
+            otherPartyId: peerId,
+            otherPartyName: peerName,
+            lastMessageText: preview,
+            lastMessageTime: msg.createdAt,
+            unreadCount: isCurrentThread || msg.senderId === user.id ? 0 : 1,
+            isSeller: false
           },
           ...prev
-        ]);
-        setChatSessions((prev) =>
-          prev.map((s) =>
-            s.auctionId === msg.auctionId
-              ? { ...s, unreadCount: s.unreadCount + 1, lastMessageText: msg.text || (msg.fileUrl ? "[Photo]" : (msg.audioUrl ? "[Voice Message]" : "[Video]")) }
-              : s
-          )
-        );
-        showToast(`New message from ${msg.senderName}!`);
+        ];
+      });
+
+      if (!isCurrentThread && msg.senderId !== user.id) {
+        showToast(`💬 New message from ${peerName}`);
       }
     });
 
@@ -2669,7 +2945,8 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
 
     // Real-time Chat whole session clear listener
     connection.on("SessionCleared", (data) => {
-      if (activeSession && activeSession.auctionId === data.auctionId) {
+      const currentSess = activeSessionRef.current;
+      if (currentSess && data && currentSess.otherPartyId === data.otherPartyId) {
         setChatMessages([]);
       }
       loadChatSessions();
@@ -2703,7 +2980,7 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
       connection.stop().catch(() => {});
       setSignalrConnected(false);
     };
-  }, [token, user, activeSession, auctions]);
+  }, [token, user?.id]);
 
   const loadChatSessions = () => {
     if (!token) return;
@@ -2717,33 +2994,99 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
       .catch((err) => console.error("Error loading chat sessions:", err));
   };
 
+  const loadChatDirectory = (q = "") => {
+    if (!token) return;
+    fetch(`${API_URL}/api/chat/directory?q=${encodeURIComponent(q)}`, {
+      headers: { "Authorization": `Bearer ${token}` }
+    })
+      .then((res) => res.json())
+      .then((data) => {
+        setChatDirectoryUsers(data.users || []);
+      })
+      .catch((err) => console.error("Error loading user directory:", err));
+  };
+
   useEffect(() => {
     if (user && user.role !== "admin") {
       loadChatSessions();
     }
   }, [user, currentView]);
 
-  // Fetch messages in active chat
   useEffect(() => {
-    if (!activeSession) return;
-    
-    // Inject otherPartyId query parameter if user is the seller in this chat session
-    const url = activeSession.isSeller 
-      ? `${API_URL}/api/chat/messages/${activeSession.auctionId}?otherPartyId=${activeSession.otherPartyId}`
-      : `${API_URL}/api/chat/messages/${activeSession.auctionId}`;
+    if (currentView === "chat" && token) {
+      loadChatDirectory(chatUserSearchQuery);
+    }
+  }, [currentView, chatUserSearchQuery, token]);
 
-    fetch(url, {
+  // Connect XMPP-over-WebSocket (RFC 7395) when enabled by backend config; falls back cleanly to SignalR/REST
+  useEffect(() => {
+    if (!token || !user?.id) {
+      if (xmppClientRef.current) {
+        xmppClientRef.current.disconnect();
+        xmppClientRef.current = null;
+      }
+      setXmppStatus("disconnected");
+      return;
+    }
+
+    let cancelled = false;
+    const xmpp = new AelamXmppClient();
+    xmpp.onStatusChange = (status) => {
+      if (!cancelled) setXmppStatus(status);
+    };
+    xmpp.onMessage = (xmppMsg) => {
+      if (cancelled || !xmppMsg.senderId) return;
+      const currentSess = activeSessionRef.current;
+      const isCurrentThread = currentSess && currentSess.otherPartyId === xmppMsg.senderId;
+      if (isCurrentThread) {
+        setChatMessages((prev) => {
+          if (prev.some((m) => m.id === xmppMsg.id || (m.text === xmppMsg.text && m.senderId === xmppMsg.senderId && Math.abs(new Date(m.createdAt) - new Date(xmppMsg.createdAt)) < 3000))) {
+            return prev;
+          }
+          return [...prev, xmppMsg];
+        });
+      }
+    };
+    xmppClientRef.current = xmpp;
+
+    fetch(`${API_URL}/api/chat/xmpp-config`, {
+      headers: { Authorization: `Bearer ${token}` }
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((cfg) => {
+        if (!cancelled && cfg && cfg.enabled) {
+          xmpp.connect(cfg);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setXmppStatus("disconnected");
+      });
+
+    return () => {
+      cancelled = true;
+      xmpp.disconnect();
+      xmppClientRef.current = null;
+    };
+  }, [token, user?.id]);
+
+  // Fetch messages in active chat (direct user-to-user thread)
+  useEffect(() => {
+    if (!activeSession || !activeSession.otherPartyId) return;
+
+    fetch(`${API_URL}/api/chat/direct/${activeSession.otherPartyId}`, {
       headers: { "Authorization": `Bearer ${token}` }
     })
       .then((res) => res.json())
       .then((data) => {
         setChatMessages(data.messages || []);
-        // Reset local translated cache on switching conversations
+        if (data.otherParty?.name) {
+          setActiveSession((prev) => prev && prev.otherPartyId === data.otherParty.id ? { ...prev, otherPartyName: data.otherParty.name } : prev);
+        }
         setTranslatedMessages({});
         setChatSessions((prev) =>
           prev.map((s) =>
-            s.auctionId === activeSession.auctionId && s.otherPartyId === activeSession.otherPartyId 
-              ? { ...s, unreadCount: 0 } 
+            s.otherPartyId === activeSession.otherPartyId
+              ? { ...s, unreadCount: 0, otherPartyName: data.otherParty?.name || s.otherPartyName }
               : s
           )
         );
@@ -2752,7 +3095,7 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
         }, 100);
       })
       .catch((err) => console.error("Error loading chat messages:", err));
-  }, [activeSession]);
+  }, [activeSession?.otherPartyId]);
 
   // Logins
   const handleLogin = (e) => {
@@ -2811,7 +3154,12 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
       .then((data) => {
         setAuthTab("otp");
         setOtpCooldown(60);
-        setAuthMessage({ text: "OTP verification code sent! Check your inbox.", isError: false });
+        setAuthMessage({
+          text: data.emailSentViaSmtp === false
+            ? (data.message || "Email delivery failed. Check backend/dev-mailbox.txt for your OTP.")
+            : "OTP verification code sent! Check your inbox.",
+          isError: data.emailSentViaSmtp === false
+        });
         setAuthPassword("");
       })
       .catch((err) => {
@@ -2861,7 +3209,12 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
       })
       .then((data) => {
         setOtpCooldown(60);
-        setAuthMessage({ text: "A fresh verification code has been dispatched.", isError: false });
+        setAuthMessage({
+          text: data.emailSentViaSmtp === false
+            ? (data.message || "Email delivery failed. Check backend/dev-mailbox.txt for your OTP.")
+            : "A fresh verification code has been dispatched.",
+          isError: data.emailSentViaSmtp === false
+        });
       })
       .catch((err) => {
         setAuthMessage({ text: err.message, isError: true });
@@ -2921,6 +3274,39 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
       .catch((err) => {
         setSettingsMessage({ text: err.message, isError: true });
       });
+  };
+
+  const handleDeactivateAccount = async (e) => {
+    e.preventDefault();
+    setDeactivateMessage({ text: "", isError: false });
+    if (!deactivatePassword.trim()) {
+      setDeactivateMessage({ text: "Please enter your current password to confirm deletion.", isError: true });
+      return;
+    }
+    const confirmed = window.confirm("This will permanently delete your account, listings, bids, messages, notifications, reviews, and profile data. This action cannot be undone. Continue?");
+    if (!confirmed) return;
+
+    setDeactivateLoading(true);
+    try {
+      const res = await fetch(`${API_URL}/api/auth/deactivate-account`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${token}`
+        },
+        body: JSON.stringify({ password: deactivatePassword })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to delete account.");
+      setDeactivatePassword("");
+      setDeactivateConfirmOpen(false);
+      showToast("Your account and all data have been permanently deleted.");
+      handleLogout();
+    } catch (err) {
+      setDeactivateMessage({ text: err.message, isError: true });
+    } finally {
+      setDeactivateLoading(false);
+    }
   };
 
   const loadPasswordHistory = () => {
@@ -3012,6 +3398,7 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
   };
 
   const loadBidHistory = (auctionId) => {
+    recordAuctionView(auctionId);
     fetch(`${API_URL}/api/auctions/${auctionId}/bids`)
       .then((res) => res.json())
       .then((data) => {
@@ -3023,6 +3410,7 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
   };
 
   const openBidding = (auction) => {
+    recordAuctionView(auction.id);
     setBiddingAuction(auction);
     const minBid = auction.bidCount > 0 ? auction.currentBid + auction.minIncrement : auction.startPrice;
     setBidAmount(minBid);
@@ -3175,10 +3563,15 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
       .catch((err) => console.error(err));
   };
 
-  // Chat Operations: Text Message sending
+  // Chat Operations: Text Message sending (XMPP real-time stanza + durable MySQL persistence)
   const handleSendChatMessage = (e) => {
     e.preventDefault();
     if (!chatText.trim() || !activeSession) return;
+
+    const outboundText = chatText.trim();
+    if (xmppClientRef.current && xmppClientRef.current.connected) {
+      xmppClientRef.current.sendMessage(activeSession.otherPartyId, outboundText, activeSession.auctionId || null);
+    }
 
     fetch(`${API_URL}/api/chat/send`, {
       method: "POST",
@@ -3187,15 +3580,21 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
         "Authorization": `Bearer ${token}`
       },
       body: JSON.stringify({
-        auctionId: activeSession.auctionId,
-        text: chatText
+        receiverId: activeSession.otherPartyId,
+        auctionId: activeSession.auctionId || null,
+        text: outboundText
       })
     })
-      .then((res) => res.json())
-      .then(() => {
+      .then(async (res) => {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Failed to send message");
         setChatText("");
+        setChatMessages((prev) => prev.some((m) => m.id === data.id) ? prev : [...prev, data]);
       })
-      .catch((err) => console.error(err));
+      .catch((err) => {
+        console.error(err);
+        showToast(err.message || "Failed to send message");
+      });
   };
 
   // Chat Operations: Photo attachment sending
@@ -3212,7 +3611,8 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
           "Authorization": `Bearer ${token}`
         },
         body: JSON.stringify({
-          auctionId: activeSession.auctionId,
+          receiverId: activeSession.otherPartyId,
+          auctionId: activeSession.auctionId || null,
           photoData: reader.result
         })
       })
@@ -3236,7 +3636,8 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
           "Authorization": `Bearer ${token}`
         },
         body: JSON.stringify({
-          auctionId: activeSession.auctionId,
+          receiverId: activeSession.otherPartyId,
+          auctionId: activeSession.auctionId || null,
           videoData: reader.result
         })
       })
@@ -3274,7 +3675,8 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
               "Authorization": `Bearer ${token}`
             },
             body: JSON.stringify({
-              auctionId: activeSession.auctionId,
+              receiverId: activeSession.otherPartyId,
+              auctionId: activeSession.auctionId || null,
               audioData: reader.result,
               text: transcriptionRef.current.trim() // Send voice transcription text
             })
@@ -3365,7 +3767,8 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
           "Authorization": `Bearer ${token}`
         },
         body: JSON.stringify({
-          auctionId: activeSession.auctionId,
+          receiverId: activeSession.otherPartyId,
+          auctionId: activeSession.auctionId || null,
           text: locationMessage
         })
       }).catch(console.error);
@@ -3415,32 +3818,76 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
       });
   };
 
-  // Bidders click "Message Seller" to open a single consolidated chat session per seller
-  const handleMessageSeller = (auctionOrUser) => {
+  // Open end-to-end user-to-user direct chat with real name resolution
+  const handleMessageSeller = async (auctionOrUser) => {
     const isObj = typeof auctionOrUser === 'object' && auctionOrUser !== null;
-    const targetUserId = isObj ? (auctionOrUser.sellerId || auctionOrUser.id) : auctionOrUser;
-    const targetUserName = isObj ? (auctionOrUser.seller || auctionOrUser.name) : `Trader #${targetUserId}`;
-    const productTitle = isObj ? (auctionOrUser.title || "Marketplace Inquiry") : "Direct Inquiry";
-    const auctionId = isObj ? auctionOrUser.id : 1;
+    const targetUserId = Number(isObj ? (auctionOrUser.sellerId || auctionOrUser.id) : auctionOrUser);
+    if (!targetUserId || (user && targetUserId === user.id)) {
+      if (user && targetUserId === user.id) showToast("You cannot message yourself.");
+      return;
+    }
 
-    // Reuse existing chat thread if messaging the same seller
-    const existing = chatSessions.find(s => s.otherPartyId === targetUserId || s.otherPartyName === targetUserName);
-    
+    const isAuctionObj = isObj && Boolean(auctionOrUser.sellerId);
+    let targetUserName = isObj ? (auctionOrUser.seller || auctionOrUser.name || "") : "";
+    let targetAvatar = isObj ? (auctionOrUser.avatarUrl || "") : "";
+    let targetPhone = isObj ? (auctionOrUser.sellerPhone || auctionOrUser.phoneNumber || "") : "";
+
+    if (!targetUserName && viewProfileUser && Number(viewProfileUser.id) === targetUserId) {
+      targetUserName = viewProfileUser.name || "";
+      targetPhone = viewProfileUser.phoneNumber || "";
+    }
+
+    if (!targetUserName) {
+      const matchedAuction = auctions.find((a) => a.sellerId === targetUserId && a.seller);
+      if (matchedAuction) targetUserName = matchedAuction.seller;
+    }
+
+    if (!targetUserName) {
+      try {
+        const res = await fetch(`${API_URL}/api/profiles/${targetUserId}`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : {}
+        });
+        if (res.ok) {
+          const data = await res.json();
+          targetUserName = data.user?.name || "";
+          targetPhone = data.user?.phoneNumber || "";
+          targetAvatar = data.profile?.avatarUrl || "";
+        }
+      } catch (e) {
+        console.error("Failed to resolve user name:", e);
+      }
+    }
+
+    if (!targetUserName) {
+      targetUserName = "User";
+    }
+
+    const productTitle = isAuctionObj ? (auctionOrUser.title || "Listing Inquiry") : "Direct User Message";
+    const auctionId = isAuctionObj ? auctionOrUser.id : null;
+
+    const existing = chatSessions.find(s => Number(s.otherPartyId) === targetUserId);
     if (existing) {
-      setActiveSession(existing);
+      const updated = {
+        ...existing,
+        otherPartyName: targetUserName || existing.otherPartyName,
+        auctionId: auctionId || existing.auctionId,
+        auctionTitle: auctionId ? productTitle : existing.auctionTitle
+      };
+      setActiveSession(updated);
     } else {
       const newSession = {
         id: `chat_user_${targetUserId}`,
         auctionId: auctionId,
         auctionTitle: productTitle,
-        auctionImageUrl: isObj ? (auctionOrUser.imageUrl || "") : "",
+        auctionImageUrl: isAuctionObj ? (auctionOrUser.imageUrl || "") : "",
         otherPartyId: targetUserId,
         otherPartyName: targetUserName,
-        otherPartyPhone: isObj ? (auctionOrUser.sellerPhone || "") : "",
+        otherPartyAvatar: targetAvatar,
+        otherPartyPhone: targetPhone,
         unreadCount: 0,
         isSeller: false
       };
-      setChatSessions(prev => [newSession, ...prev.filter(s => s.otherPartyId !== targetUserId)]);
+      setChatSessions(prev => [newSession, ...prev.filter(s => Number(s.otherPartyId) !== targetUserId)]);
       setActiveSession(newSession);
     }
     setCurrentView("chat");
@@ -3580,9 +4027,9 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
   };
 
   const handleClearWholeChat = () => {
-    if (!confirm("Are you sure you want to delete the entire chat history (WhatsApp style)? This cannot be undone.")) return;
+    if (!activeSession || !confirm("Are you sure you want to delete the entire chat history? This cannot be undone.")) return;
 
-    fetch(`${API_URL}/api/chat/session/${activeSession.auctionId}?otherPartyId=${activeSession.otherPartyId}`, {
+    fetch(`${API_URL}/api/chat/direct/${activeSession.otherPartyId}`, {
       method: "DELETE",
       headers: { "Authorization": `Bearer ${token}` }
     })
@@ -3673,19 +4120,19 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
               </button>
             </div>
 
-            {/* Mobile-Friendly Quick Stats Bar */}
+            {/* Real-Time Database Stats Bar */}
             <div className="stats-grid" style={{ marginTop: "40px", maxWidth: "800px", marginLeft: "auto", marginRight: "auto" }}>
               <div className="glass stat-card" style={{ padding: "20px" }}>
                 <span>Live Floor Items</span>
-                <strong>{auctions.filter((a) => a.status === "live").length}</strong>
+                <strong>{platformStats.liveAuctionsCount || auctions.filter((a) => a.status === "live").length}</strong>
               </div>
               <div className="glass stat-card" style={{ padding: "20px" }}>
-                <span>Active Traders</span>
-                <strong>1,200+</strong>
+                <span>Verified Users</span>
+                <strong>{platformStats.activeTradersCount ?? 0}</strong>
               </div>
               <div className="glass stat-card" style={{ padding: "20px" }}>
-                <span>Real-Time Latency</span>
-                <strong>&lt; 0.3s</strong>
+                <span>API Response</span>
+                <strong>{platformStats.latencyMs !== null ? `${platformStats.latencyMs} ms` : `${platformStats.totalBidsCount ?? 0} bids`}</strong>
               </div>
             </div>
           </section>
@@ -3722,6 +4169,8 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
                         auctionComments={auctionComments}
                         onAddComment={handleAddAuctionComment}
                         onNavigateToProfile={handleNavigateToProfile}
+                        onLike={handleToggleAuctionLike}
+                        onPreviewImage={(url) => { recordAuctionView(a.id); setPreviewImageUrl(url); }}
                       />
                     ))}
                 </div>
@@ -3907,7 +4356,7 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
               title="Click to view your Instagram Profile"
             >
               <div className="name">{user.name}</div>
-              <div className="role">{user.role === "admin" ? "System Admin" : "Floor Trader"}</div>
+              <div className="role">{user.role === "admin" ? "Admin" : "Member"}</div>
             </div>
 
 
@@ -4016,17 +4465,30 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
               {/* TOP RIGHT: Notification Bell & Dropdown */}
               <div style={{ display: "flex", alignItems: "center", gap: "8px", flexShrink: 0 }}>
                 <div className="notification-container" style={{ position: "relative" }}>
-                  <button className="notification-bell-btn" style={{ width: "36px", height: "36px", display: "flex", alignItems: "center", justifyContent: "center" }} onClick={() => { setShowNotifications(!showNotifications); fetchFollowRequests(); }}>
+                  <button className="notification-bell-btn" style={{ width: "36px", height: "36px", display: "flex", alignItems: "center", justifyContent: "center" }} onClick={() => { setShowNotifications(!showNotifications); fetchFollowRequests(); loadNotifications(); }}>
                     <Bell size={18} />
-                    {(notifications.length + followRequests.length) > 0 && (
-                      <span className="notification-badge">{notifications.length + followRequests.length}</span>
+                    {(notifications.filter(n => !n.isRead).length + followRequests.length) > 0 && (
+                      <span className="notification-badge">{notifications.filter(n => !n.isRead).length + followRequests.length}</span>
                     )}
                   </button>
                   {showNotifications && (
-                    <div className="glass notification-dropdown" style={{ width: "300px", right: 0, left: "auto", zIndex: 3000 }}>
+                    <div className="glass notification-dropdown" style={{ width: "320px", right: 0, left: "auto", zIndex: 3000 }}>
                           <div className="notification-header">
                             <span>Notifications & Follow Requests</span>
-                            <button style={{ background: "none", border: "none", color: "var(--primary)", cursor: "pointer", fontSize: "11px" }} onClick={() => setNotifications([])}>Clear</button>
+                            <button
+                              style={{ background: "none", border: "none", color: "var(--primary)", cursor: "pointer", fontSize: "11px" }}
+                              onClick={() => {
+                                if (token) {
+                                  fetch(`${API_URL}/api/notifications/read-all`, {
+                                    method: "POST",
+                                    headers: { Authorization: `Bearer ${token}` }
+                                  }).catch(() => {});
+                                }
+                                setNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
+                              }}
+                            >
+                              Mark All Read
+                            </button>
                           </div>
 
                           {/* Pending Follow Requests List */}
@@ -4056,16 +4518,54 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
                             <div style={{ padding: "16px 0", textAlign: "center", color: "var(--text-muted)", fontSize: "13px" }}>No new notifications</div>
                           ) : (
                             notifications.map((n) => (
-                              <div key={n.id} className="notification-item unread" onClick={() => {
-                                const sess = chatSessions.find((s) => s.auctionId === n.auctionId);
-                                if (sess) setActiveSession(sess);
-                                setCurrentView("chat");
-                                setShowNotifications(false);
-                              }}>
+                              <div
+                                key={n.id}
+                                className={`notification-item ${n.isRead ? "" : "unread"}`}
+                                onClick={() => {
+                                  if (token && n.id && !n.isRead) {
+                                    fetch(`${API_URL}/api/notifications/${n.id}/read`, {
+                                      method: "POST",
+                                      headers: { Authorization: `Bearer ${token}` }
+                                    }).catch(() => {});
+                                    setNotifications((prev) => prev.map((item) => item.id === n.id ? { ...item, isRead: true } : item));
+                                  }
+
+                                  if (n.actionUrl && n.actionUrl.startsWith("chat:")) {
+                                    const targetId = Number(n.actionUrl.split(":")[1]);
+                                    const sess = chatSessions.find((s) => s.otherPartyId === targetId);
+                                    if (sess) {
+                                      setActiveSession(sess);
+                                      setCurrentView("chat");
+                                    } else if (targetId) {
+                                      handleMessageSeller(targetId);
+                                    }
+                                  } else if (n.actionUrl === "checkout") {
+                                    setCurrentView("checkout");
+                                  } else if (n.actionUrl === "seller") {
+                                    setCurrentView("seller");
+                                  } else if (n.actionUrl === "admin" && user?.role === "admin") {
+                                    setCurrentView("admin");
+                                  } else if (n.type === "message" || n.senderId) {
+                                    const peerId = n.senderId;
+                                    const sess = chatSessions.find((s) => (peerId && s.otherPartyId === peerId) || (n.auctionId && s.auctionId === n.auctionId));
+                                    if (sess) {
+                                      setActiveSession(sess);
+                                      setCurrentView("chat");
+                                    } else if (peerId) {
+                                      handleMessageSeller({ id: peerId, name: n.senderName });
+                                    }
+                                  } else {
+                                    setCurrentView("bidder");
+                                  }
+                                  setShowNotifications(false);
+                                }}
+                              >
                                 <div className="notification-item-content">
-                                  <h5>{n.senderName || n.title || "Notification"}</h5>
-                                  <p>{n.text || n.message}</p>
-                                  <span style={{ fontSize: "9px", color: "var(--text-muted)" }}>{n.time || "Recent"}</span>
+                                  <h5>{n.title || n.senderName || "Notification"}</h5>
+                                  <p>{n.message || n.text}</p>
+                                  <span style={{ fontSize: "9px", color: "var(--text-muted)" }}>
+                                    {n.createdAt ? new Date(n.createdAt).toLocaleString() : (n.time || "Recent")}
+                                  </span>
                                 </div>
                               </div>
                             ))
@@ -4085,8 +4585,8 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
                   {/* ML Recommended For You Carousel */}
                   {recommendations.length > 0 && (
                     <div style={{ background: "rgba(99, 102, 241, 0.05)", border: "1px solid var(--border-active)", borderRadius: "16px", padding: "16px" }}>
-                      <h3 style={{ color: "var(--text-primary)", marginBottom: "12px", fontSize: "16px", display: "flex", alignItems: "center", gap: "8px" }}>
-                        <Sparkles size={18} style={{ color: "var(--accent-amber)" }} /> Recommended For You (AI Personalization)
+                      <h3 style={{ color: "var(--text-primary)", marginBottom: "12px", fontSize: "15px", display: "flex", alignItems: "center", gap: "8px" }}>
+                        <Sparkles size={16} style={{ color: "var(--accent-amber)" }} /> Recommended For You
                       </h3>
                       <div style={{ display: "flex", gap: "14px", overflowX: "auto", paddingBottom: "8px", scrollSnapType: "x mandatory" }}>
                         {recommendations.slice(0, 10).map((rec, idx) => (
@@ -4127,7 +4627,7 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
                       <input 
                         type="text" 
                         className="form-control" 
-                        placeholder="Search items by product name, category, or seller..." 
+                        placeholder="Search auctions..." 
                         value={bidderSearchQuery}
                         onChange={(e) => setBidderSearchQuery(e.target.value)}
                         style={{ paddingLeft: "46px", height: "46px", borderRadius: "12px", fontSize: "14px" }}
@@ -4180,7 +4680,9 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
                               onNavigateToProfile={handleNavigateToProfile}
                               isWishlisted={wishlist.some(w => w.id === a.id)}
                               onToggleWishlist={toggleWishlist}
-                              onOpenGallery={(auc) => setSelectedGalleryAuction(auc)}
+                              onOpenGallery={(auc) => { recordAuctionView(auc.id); setSelectedGalleryAuction(auc); }}
+                              onLike={handleToggleAuctionLike}
+                              onPreviewImage={(url) => { recordAuctionView(a.id); setPreviewImageUrl(url); }}
                             />
 
                           ))}
@@ -4385,6 +4887,8 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
                             auctionComments={auctionComments}
                             onAddComment={handleAddAuctionComment}
                             onNavigateToProfile={handleNavigateToProfile}
+                            onLike={handleToggleAuctionLike}
+                            onPreviewImage={(url) => { recordAuctionView(a.id); setPreviewImageUrl(url); }}
                           />
                         ))}
                     </div>
@@ -4443,6 +4947,8 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
                         auctionComments={auctionComments}
                         onAddComment={handleAddAuctionComment}
                         onNavigateToProfile={handleNavigateToProfile}
+                        onLike={handleToggleAuctionLike}
+                        onPreviewImage={(url) => { recordAuctionView(a.id); setPreviewImageUrl(url); }}
                       />
                     ))}
                   </div>
@@ -4454,37 +4960,94 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
             {currentView === "chat" && (
               <div className="chat-layout">
                 <div className={`chat-sessions-list ${activeSession ? "has-active" : ""}`}>
-                  <h3 style={{ fontSize: "14px", color: "var(--primary)", textTransform: "uppercase", paddingBottom: "12px", display: "flex", alignItems: "center", gap: "8px" }}>
-                    <MessageSquare size={18} /> User Messaging Hub
-                  </h3>
+                  <div className="chat-sidebar-top">
+                    <h3 className="chat-sidebar-title">
+                      <MessageSquare size={17} color="var(--primary)" /> Messages
+                      <span
+                        className={`chat-conn-dot ${xmppStatus === "ready" ? "xmpp" : "signalr"}`}
+                        title={xmppStatus === "ready" ? "XMPP connected" : "Live sync active"}
+                      />
+                    </h3>
+
+                    {/* Compact Dropdown: New Direct Chat */}
+                    <div className="chat-dropdown-anchor">
+                      <button
+                        type="button"
+                        className="btn btn-primary chat-new-btn"
+                        onClick={() => setShowChatUserDropdown((prev) => !prev)}
+                      >
+                        <PlusCircle size={14} /> New Chat
+                        <ChevronDown size={14} style={{ transform: showChatUserDropdown ? "rotate(180deg)" : "none", transition: "transform 0.2s" }} />
+                      </button>
+
+                      {showChatUserDropdown && (
+                        <div className="glass chat-new-dropdown">
+                          <div style={{ position: "relative" }}>
+                            <Search size={13} style={{ position: "absolute", left: "10px", top: "10px", color: "var(--text-muted)" }} />
+                            <input
+                              type="text"
+                              autoFocus
+                              className="form-control"
+                              placeholder="Search users..."
+                              value={chatUserSearchQuery}
+                              onChange={(e) => setChatUserSearchQuery(e.target.value)}
+                              style={{ paddingLeft: "30px", paddingRight: "10px", paddingTop: "6px", paddingBottom: "6px", fontSize: "12.5px", borderRadius: "8px" }}
+                            />
+                          </div>
+                          <div className="chat-dropdown-list">
+                            {chatDirectoryUsers.length === 0 ? (
+                              <div className="chat-dropdown-empty">No users found</div>
+                            ) : (
+                              chatDirectoryUsers.map((u) => (
+                                <button
+                                  key={u.id}
+                                  type="button"
+                                  className="chat-dropdown-item"
+                                  onClick={() => {
+                                    handleMessageSeller({ id: u.id, name: u.name, avatarUrl: u.avatarUrl });
+                                    setChatUserSearchQuery("");
+                                    setShowChatUserDropdown(false);
+                                  }}
+                                >
+                                  <div className="chat-dropdown-avatar">
+                                    {u.avatarUrl ? (
+                                      <img src={u.avatarUrl.startsWith("http") ? u.avatarUrl : `${API_URL}${u.avatarUrl}`} alt="" />
+                                    ) : (
+                                      (u.name || "U")[0].toUpperCase()
+                                    )}
+                                  </div>
+                                  <span className="chat-dropdown-name">{u.name}</span>
+                                </button>
+                              ))
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
                   {chatSessions.length === 0 ? (
-                    <div style={{ textAlign: "center", padding: "40px 10px", color: "var(--text-muted)", fontSize: "13px" }}>
-                      <MessageSquare size={32} style={{ marginBottom: "8px", opacity: 0.5 }} />
-                      <div>No active user conversations. Click "Message" on any seller or profile to chat!</div>
+                    <div style={{ textAlign: "center", padding: "28px 10px", color: "var(--text-muted)", fontSize: "12.5px" }}>
+                      <MessageSquare size={26} style={{ marginBottom: "8px", opacity: 0.45 }} />
+                      <div>No conversations yet.</div>
                     </div>
                   ) : (
                     chatSessions.map((sess, idx) => (
                       <div 
                         key={`sess_${sess.otherPartyId || sess.id}_${idx}`} 
                         className={`chat-session-item ${activeSession && activeSession.otherPartyId === sess.otherPartyId ? "active" : ""}`} 
-                        onClick={() => setActiveSession(sess)}
-                        style={{ display: "flex", alignItems: "center", gap: "12px", padding: "12px", borderRadius: "12px", marginBottom: "6px", cursor: "pointer", background: activeSession && activeSession.otherPartyId === sess.otherPartyId ? "rgba(255, 255, 255, 0.12)" : "transparent", border: "1px solid var(--border-glass)" }}
+                        onClick={() => { setActiveSession(sess); setShowChatUserDropdown(false); }}
                       >
-                        <div style={{ width: "42px", height: "42px", borderRadius: "50%", background: "linear-gradient(135deg, #6366f1 0%, #4f46e5 100%)", color: "white", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: "bold", fontSize: "18px", flexShrink: 0 }}>
-                          {sess.otherPartyName ? sess.otherPartyName[0].toUpperCase() : "U"}
-                        </div>
-                        <div className="chat-session-details" style={{ flex: 1, minWidth: 0 }}>
-                          <h4 style={{ margin: 0, fontSize: "14px", color: "white", fontWeight: "700", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                            {sess.otherPartyName}
-                          </h4>
-                          <span style={{ fontSize: "11px", color: "var(--secondary)", display: "block", marginTop: "2px" }}>
-                            Verified Marketplace Trader
-                          </span>
-                          {sess.lastMessageText && (
-                            <p style={{ margin: "2px 0 0 0", fontSize: "11.5px", color: "var(--text-secondary)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                              {sess.lastMessageText}
-                            </p>
+                        <div className="chat-session-avatar">
+                          {sess.otherPartyAvatar ? (
+                            <img src={sess.otherPartyAvatar.startsWith("http") ? sess.otherPartyAvatar : `${API_URL}${sess.otherPartyAvatar}`} alt="" />
+                          ) : (
+                            sess.otherPartyName ? sess.otherPartyName[0].toUpperCase() : "U"
                           )}
+                        </div>
+                        <div className="chat-session-details">
+                          <h4>{sess.otherPartyName}</h4>
+                          {sess.lastMessageText && <p>{sess.lastMessageText}</p>}
                         </div>
                         {sess.unreadCount > 0 && (
                           <span className="chat-session-unread-badge">{sess.unreadCount}</span>
@@ -4498,68 +5061,57 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
                   {activeSession ? (
                     <>
                       <div className="chat-header">
-                        <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-                          {activeSession && (
-                            <button 
-                              className="btn btn-secondary mobile-chat-back-btn" 
-                              style={{ padding: "6px 10px", fontSize: "12px" }}
-                              onClick={() => setActiveSession(null)}
-                              title="Back to Conversations"
-                            >
-                              <ChevronLeft size={16} />
-                            </button>
-                          )}
-                          <div className="chat-header-user">
-                            <h3 style={{ fontSize: "17px", margin: 0, color: "white" }}>💬 {activeSession.otherPartyName}</h3>
-                            <span style={{ fontSize: "11px", color: "var(--text-secondary)" }}>Verified Trader Channel</span>
+                        <div style={{ display: "flex", alignItems: "center", gap: "10px", minWidth: 0 }}>
+                          <button 
+                            className="btn btn-secondary mobile-chat-back-btn" 
+                            style={{ padding: "6px 10px", fontSize: "12px" }}
+                            onClick={() => setActiveSession(null)}
+                            title="Back"
+                          >
+                            <ChevronLeft size={16} />
+                          </button>
+                          <div className="chat-header-user" style={{ cursor: "pointer", minWidth: 0 }} onClick={() => handleNavigateToProfile(activeSession.otherPartyId)}>
+                            <h3>{activeSession.otherPartyName}</h3>
+                            {activeSession.auctionTitle && (
+                              <span>{activeSession.auctionTitle}</span>
+                            )}
                           </div>
                         </div>
 
-
-
-                        {/* WhatsApp-style delete whole chat conversation */}
-                        <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: "8px", flexShrink: 0 }}>
                           <button 
                             className="btn btn-secondary" 
-                            style={{ padding: "6px 12px", border: "1px solid var(--accent-red)", color: "var(--accent-red)", display: "flex", alignItems: "center", gap: "6px", fontSize: "12px" }} 
+                            style={{ padding: "6px 10px", border: "1px solid rgba(239,68,68,0.45)", color: "var(--accent-red)", display: "flex", alignItems: "center", gap: "5px", fontSize: "11.5px" }} 
                             onClick={handleClearWholeChat}
-                            title="Delete Whole Chat"
+                            title="Clear chat"
                           >
-                            <Trash2 size={13} /> Clear Chat
+                            <Trash2 size={13} /> Clear
                           </button>
 
-                          {/* Integrated Language Translator Dropdown */}
-                          <div style={{ display: "flex", alignItems: "center", gap: "8px", background: "rgba(255,255,255,0.03)", padding: "6px 12px", borderRadius: "8px", border: "1px solid var(--border-glass)" }}>
-                            <Globe size={14} color="var(--primary)" />
+                          <div className="chat-lang-select">
+                            <Globe size={13} color="var(--primary)" />
                             <select 
-                              style={{ background: "none", border: "none", color: "white", fontSize: "11px", outline: "none", cursor: "pointer", fontWeight: "600" }} 
                               value={myLanguage} 
                               onChange={(e) => {
                                 setMyLanguage(e.target.value);
                                 setTranslatedMessages({});
                               }}
                             >
-                              <option value="en" style={{ backgroundColor: "#111827" }}>English</option>
-                              <option value="ta" style={{ backgroundColor: "#111827" }}>Tamil (தமிழ்)</option>
-                              <option value="hi" style={{ backgroundColor: "#111827" }}>Hindi (हिन्दी)</option>
-                              <option value="es" style={{ backgroundColor: "#111827" }}>Spanish (Español)</option>
-                              <option value="fr" style={{ backgroundColor: "#111827" }}>French (Français)</option>
+                              <option value="en">EN</option>
+                              <option value="ta">TA</option>
+                              <option value="hi">HI</option>
+                              <option value="es">ES</option>
+                              <option value="fr">FR</option>
                             </select>
                           </div>
                         </div>
-
-                        {activeSession.otherPartyPhone && (
-                          <div className="chat-header-phone">
-                            <Phone size={14} /> Contact: {activeSession.otherPartyPhone}
-                          </div>
-                        )}
                       </div>
 
                       <div className="chat-feed">
                         {chatMessages.length === 0 ? (
-                          <div style={{ textAlign: "center", color: "var(--text-muted)", margin: "auto" }}>
-                            <MessageSquare size={48} style={{ opacity: 0.2, marginBottom: "16px" }} />
-                            <p>No messages exchanged yet. Say hello to establish transaction terms!</p>
+                          <div style={{ textAlign: "center", color: "var(--text-muted)", margin: "auto", fontSize: "13px" }}>
+                            <MessageSquare size={36} style={{ opacity: 0.25, marginBottom: "10px" }} />
+                            <p>No messages yet. Say hello!</p>
                           </div>
                         ) : (
                           chatMessages.map((m) => {
@@ -5231,14 +5783,70 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
                 <div className="glass" style={{ padding: "20px", border: "1px solid rgba(239, 68, 68, 0.25)", background: "rgba(239, 68, 68, 0.02)", marginTop: "12px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "16px" }}>
                     <div>
-                      <strong style={{ color: "var(--accent-red)", fontSize: "14.5px" }}>Log Out of Account</strong>
-                      <p style={{ fontSize: "12px", color: "var(--text-secondary)", marginTop: "4px" }}>Pressing Log Out will clear your session keys and redirect to login.</p>
+                      <strong style={{ color: "var(--accent-red)", fontSize: "14.5px" }}>Log Out</strong>
+                      <p style={{ fontSize: "12px", color: "var(--text-secondary)", marginTop: "2px" }}>End your current session.</p>
                     </div>
                     <button className="btn btn-danger" style={{ width: "fit-content", padding: "10px 24px", display: "flex", gap: "8px", alignItems: "center" }} onClick={handleLogout}>
                       <LogOut size={16} /> Log Out
                     </button>
                   </div>
                 </div>
+
+                {/* Danger Zone: Deactivate & Permanently Delete Account */}
+                {user?.role !== "admin" && (
+                  <div className="glass" style={{ padding: "20px", border: "1px solid rgba(239, 68, 68, 0.4)", background: "rgba(127, 29, 29, 0.12)", marginTop: "12px" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "16px" }}>
+                      <div>
+                        <strong style={{ color: "#f87171", fontSize: "14.5px", display: "flex", alignItems: "center", gap: "8px" }}>
+                          <Trash2 size={16} /> Delete Account
+                        </strong>
+                        <p style={{ fontSize: "12px", color: "var(--text-secondary)", marginTop: "2px" }}>
+                          Permanently removes your account and all data.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        style={{ width: "fit-content", padding: "10px 22px", background: "#b91c1c" }}
+                        onClick={() => {
+                          setDeactivateConfirmOpen((prev) => !prev);
+                          setDeactivateMessage({ text: "", isError: false });
+                        }}
+                      >
+                        {deactivateConfirmOpen ? "Cancel" : "Deactivate Account"}
+                      </button>
+                    </div>
+
+                    {deactivateConfirmOpen && (
+                      <form onSubmit={handleDeactivateAccount} style={{ marginTop: "16px", paddingTop: "16px", borderTop: "1px solid rgba(239, 68, 68, 0.25)", maxWidth: "460px" }}>
+                        {deactivateMessage.text && (
+                          <div className="badge" style={{ width: "100%", padding: "10px", marginBottom: "12px", textAlign: "center", display: "block", backgroundColor: "rgba(239, 68, 68, 0.18)", color: "#fca5a5" }}>
+                            {deactivateMessage.text}
+                          </div>
+                        )}
+                        <div className="form-group">
+                          <label style={{ color: "#fca5a5", fontSize: "12.5px" }}>Confirm your current password to permanently delete all data</label>
+                          <input
+                            type="password"
+                            required
+                            className="form-control"
+                            placeholder="Enter your password"
+                            value={deactivatePassword}
+                            onChange={(e) => setDeactivatePassword(e.target.value)}
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          className="btn btn-danger"
+                          disabled={deactivateLoading}
+                          style={{ width: "100%", marginTop: "8px", background: "#dc2626" }}
+                        >
+                          {deactivateLoading ? "Deleting all account data..." : "Permanently Delete My Account & Data"}
+                        </button>
+                      </form>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
@@ -5263,21 +5871,26 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
                             <div style={{ position: "absolute", top: "50%", left: "50%", transform: "translate(-50%,-50%)", textAlign: "center", zIndex: 12 }}>
                               <button className="btn btn-primary" style={{ padding: "14px 28px", fontSize: "15px", display: "flex", alignItems: "center", gap: "10px" }} onClick={async () => {
                                 try {
-                                  const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+                                  setRtcError("");
+                                  const stream = await getSafeMediaStream({ video: true, audio: true });
+                                  if (localStreamRef.current) {
+                                    localStreamRef.current.getTracks().forEach(t => t.stop());
+                                  }
                                   localStreamRef.current = stream;
+                                  setLocalStream(stream);
                                   if (liveVideoRef.current) {
                                     liveVideoRef.current.srcObject = stream;
                                     liveVideoRef.current.play().catch(e => console.warn("Video play warning:", e));
                                   }
                                   setIsStreaming(true);
-                                  if (liveStreamHubRef.current) {
+                                  if (liveStreamHubRef.current && liveStreamHubRef.current.state === "Connected") {
                                     await liveStreamHubRef.current.invoke("StartStream", String(activeLiveStreamId));
                                     await liveStreamHubRef.current.invoke("JoinRoom", String(activeLiveStreamId));
                                   }
                                   if (hubConnectionRef.current && hubConnectionRef.current.state === "Connected") {
                                     await hubConnectionRef.current.invoke("JoinAuctionChat", Number(activeLiveStreamId));
                                   }
-                                } catch (e) { setRtcError("Camera error: " + e.message); }
+                                } catch (e) { setRtcError(e?.message || "Camera access failed."); }
                               }}>
                                 <Camera size={20} /> Start Live Broadcast
                               </button>
@@ -5414,19 +6027,15 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
                               cursor: userLikedStreams.has(activeLiveStreamId) ? "default" : "pointer"
                             }}
                             onClick={() => {
-                              if (userLikedStreams.has(activeLiveStreamId)) {
-                                showToast("👍 You have already liked this live stream!");
-                                return;
+                              handleToggleAuctionLike(activeLiveStreamProduct);
+                              if (!userLikedStreams.has(activeLiveStreamId)) {
+                                if (hubConnectionRef.current && hubConnectionRef.current.state === "Connected") {
+                                  hubConnectionRef.current.invoke("SendReaction", Number(activeLiveStreamId), "👍").catch(console.error);
+                                }
+                                showToast("👍 Liked live stream!");
+                              } else {
+                                showToast("Like removed.");
                               }
-                              setUserLikedStreams(prev => new Set([...prev, activeLiveStreamId]));
-                              if (hubConnectionRef.current && hubConnectionRef.current.state === "Connected") {
-                                hubConnectionRef.current.invoke("AddLike", Number(activeLiveStreamId)).catch(console.error);
-                                hubConnectionRef.current.invoke("SendReaction", Number(activeLiveStreamId), "👍").catch(console.error);
-                              }
-                              if (liveStreamHubRef.current && liveStreamHubRef.current.state === "Connected") {
-                                liveStreamHubRef.current.invoke("AddLiveLike", String(activeLiveStreamId)).catch(console.error);
-                              }
-                              showToast("👍 Liked live stream!");
                             }}
                           >
                             <ThumbsUp size={16} /> <strong>{liveLikes} {userLikedStreams.has(activeLiveStreamId) ? "Liked ✅" : "Likes"}</strong>
@@ -5601,13 +6210,19 @@ Generated by AELAM Real-Time System. Secure WebRTC Session.
                           <div key={a.id} className="glass" style={{ padding: "16px", borderRadius: "12px" }}>
                             <strong style={{ fontSize: "15px", display: "block", marginBottom: "8px" }}>{a.title}</strong>
                             <p style={{ fontSize: "12px", color: "var(--text-secondary)" }}>{a.description}</p>
+                            <div style={{ display: "flex", gap: "12px", marginTop: "8px", fontSize: "11.5px", color: "var(--text-muted)" }}>
+                              <span>👁️ {a.viewCount || 0} views</span>
+                              <span>👍 {a.likeCount ?? a.likesCount ?? 0} likes</span>
+                              {(a.viewerCount || 0) > 0 && <span style={{ color: "#10b981" }}>• {a.viewerCount} watching</span>}
+                            </div>
                             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "16px" }}>
                               <strong style={{ fontSize: "14px", color: "var(--secondary)" }}>{formatCurrency(a.currentBid)}</strong>
                               <button className="btn btn-secondary" style={{ padding: "6px 16px", fontSize: "12px" }} onClick={() => {
+                                recordAuctionView(a.id);
                                 setActiveLiveStreamId(a.id);
                                 setActiveLiveStreamProduct(a);
                                 setLiveComments([]);
-                                setLiveLikes(0);
+                                setLiveLikes(a.likeCount ?? a.likesCount ?? 0);
                                 if (!window.liveAudioCtx || window.liveAudioCtx.state === 'closed') {
                                   window.liveAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
                                 }

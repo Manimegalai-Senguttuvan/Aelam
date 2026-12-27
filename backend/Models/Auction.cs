@@ -26,6 +26,9 @@ namespace Backend.Models
         public DateTime EndTime { get; set; }
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
         public bool Suspicious { get; set; } = false;
+        public int BidCount { get; set; } = 0;
+        public int ViewCount { get; set; } = 0;
+        public int LikeCount { get; set; } = 0;
         [System.ComponentModel.DataAnnotations.Schema.NotMapped]
         public string PaymentMode { get; set; } = "upi"; // 'upi', 'qr', 'both'
 

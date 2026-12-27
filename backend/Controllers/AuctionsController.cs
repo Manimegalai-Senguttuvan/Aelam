@@ -1,11 +1,13 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using Backend.Data;
 using Backend.Models;
 using Backend.Hubs;
 using Backend.Services;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.RateLimiting;
 using System.Security.Claims;
 using System.Text.RegularExpressions;
 
@@ -18,12 +20,24 @@ namespace Backend.Controllers
         private readonly AelamDbContext _context;
         private readonly IHubContext<ChatHub> _hubContext;
         private readonly SmtpService _smtpService;
+        private readonly IMemoryCache _cache;
+        private readonly RedisCacheService _redisCache;
+        private readonly LlmService _llmService;
 
-        public AuctionsController(AelamDbContext context, IHubContext<ChatHub> hubContext, SmtpService smtpService)
+        public AuctionsController(
+            AelamDbContext context,
+            IHubContext<ChatHub> hubContext,
+            SmtpService smtpService,
+            IMemoryCache cache,
+            RedisCacheService redisCache,
+            LlmService llmService)
         {
             _context = context;
             _hubContext = hubContext;
             _smtpService = smtpService;
+            _cache = cache;
+            _redisCache = redisCache;
+            _llmService = llmService;
         }
 
         public class CreateAuctionRequest
@@ -81,6 +95,49 @@ namespace Backend.Controllers
 
                         if (highestBid != null && highestBid.Bidder != null && seller != null)
                         {
+                            // Persistent in-app notifications for winner & seller
+                            var winNotif = new Notification
+                            {
+                                UserId = highestBid.BidderId,
+                                Type = "win",
+                                Title = $"🏆 You Won: {a.Title}!",
+                                Message = $"Congratulations {highestBid.Bidder.Name}! Your winning bid of {highestBid.Amount:N0} INR won '{a.Title}'. Complete payment in Checkout.",
+                                ActionUrl = "checkout",
+                                CreatedAt = DateTime.UtcNow
+                            };
+                            var soldNotif = new Notification
+                            {
+                                UserId = a.SellerId,
+                                Type = "sold",
+                                Title = $"💰 Auction Sold: {a.Title}",
+                                Message = $"Your listing '{a.Title}' closed with winning bid {highestBid.Amount:N0} INR by {highestBid.Bidder.Name}.",
+                                ActionUrl = "chat",
+                                CreatedAt = DateTime.UtcNow
+                            };
+                            _context.Notifications.AddRange(winNotif, soldNotif);
+                            await _context.SaveChangesAsync();
+
+                            await _hubContext.Clients.Group($"User_{highestBid.BidderId}").SendAsync("ReceiveNotification", new
+                            {
+                                id = winNotif.Id,
+                                type = winNotif.Type,
+                                title = winNotif.Title,
+                                message = winNotif.Message,
+                                actionUrl = winNotif.ActionUrl,
+                                auctionId = a.Id,
+                                createdAt = winNotif.CreatedAt
+                            });
+                            await _hubContext.Clients.Group($"User_{a.SellerId}").SendAsync("ReceiveNotification", new
+                            {
+                                id = soldNotif.Id,
+                                type = soldNotif.Type,
+                                title = soldNotif.Title,
+                                message = soldNotif.Message,
+                                actionUrl = soldNotif.ActionUrl,
+                                auctionId = a.Id,
+                                createdAt = soldNotif.CreatedAt
+                            });
+
                             // Send congratulations to winning bidder
                             string bidderSubject = $"🎉 CELEBRATE! BIG NEWS: You won the AELAM auction for {a.Title}! 🏆";
                             string bidderBody = $"Hello {highestBid.Bidder.Name}! 😍\n\n" +
@@ -119,12 +176,83 @@ namespace Backend.Controllers
             }
         }
 
-        [HttpGet]
-        public async Task<IActionResult> GetAll([FromQuery] string? status)
-        {
-            await CheckExpiredAuctions();
+        private sealed record PlatformStatsSnapshot(
+            int LiveAuctionsCount,
+            int ActiveTradersCount,
+            int TotalBidsCount,
+            int TotalViewsCount,
+            int TotalLikesCount);
 
-            var query = _context.Auctions.AsQueryable();
+        [HttpGet("stats")]
+        public async Task<IActionResult> GetPlatformStats()
+        {
+            var onlineUsersCount = ChatHub.GetOnlineUserCount();
+
+            if (_cache.TryGetValue("platform_stats", out PlatformStatsSnapshot? cachedStats) && cachedStats != null)
+            {
+                return Ok(new
+                {
+                    liveAuctionsCount = cachedStats.LiveAuctionsCount,
+                    activeTradersCount = cachedStats.ActiveTradersCount,
+                    totalBidsCount = cachedStats.TotalBidsCount,
+                    totalViewsCount = cachedStats.TotalViewsCount,
+                    totalLikesCount = cachedStats.TotalLikesCount,
+                    onlineUsersCount
+                });
+            }
+
+            var liveAuctionsCount = await _context.Auctions.AsNoTracking().CountAsync(a => a.Status == "live");
+            var activeTradersCount = await _context.Users.AsNoTracking().CountAsync(u => u.IsVerified && u.Role != "admin");
+            var totalBidsCount = await _context.Auctions.AsNoTracking().SumAsync(a => (int?)a.BidCount) ?? 0;
+            var totalViewsCount = await _context.Auctions.AsNoTracking().SumAsync(a => (int?)a.ViewCount) ?? 0;
+            var totalLikesCount = await _context.Auctions.AsNoTracking().SumAsync(a => (int?)a.LikeCount) ?? 0;
+
+            var snapshot = new PlatformStatsSnapshot(
+                liveAuctionsCount,
+                activeTradersCount,
+                totalBidsCount,
+                totalViewsCount,
+                totalLikesCount);
+            _cache.Set("platform_stats", snapshot, TimeSpan.FromSeconds(2));
+
+            return Ok(new
+            {
+                liveAuctionsCount,
+                activeTradersCount,
+                totalBidsCount,
+                totalViewsCount,
+                totalLikesCount,
+                onlineUsersCount
+            });
+        }
+
+        [HttpGet]
+        public async Task<IActionResult> GetAll([FromQuery] string? status, [FromQuery] int page = 1, [FromQuery] int pageSize = 100)
+        {
+            page = Math.Max(1, page);
+            pageSize = Math.Clamp(pageSize, 1, 200);
+
+            var userIdStr = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            int? currentUserId = int.TryParse(userIdStr, out var uid) ? uid : null;
+            bool isAdmin = User.IsInRole("admin");
+
+            var query = _context.Auctions
+                .AsNoTracking()
+                .Include(a => a.Seller)
+                .AsQueryable();
+
+            // eBay-style secure visibility: unapproved/pending/rejected/removed items are hidden from other buyers
+            if (!isAdmin)
+            {
+                if (currentUserId.HasValue)
+                {
+                    query = query.Where(a => a.Status == "live" || a.Status == "ended" || a.SellerId == currentUserId.Value);
+                }
+                else
+                {
+                    query = query.Where(a => a.Status == "live" || a.Status == "ended");
+                }
+            }
 
             if (!string.IsNullOrEmpty(status))
             {
@@ -133,13 +261,26 @@ namespace Backend.Controllers
 
             var rawAuctions = await query
                 .OrderByDescending(a => a.CreatedAt)
+                .Skip((page - 1) * pageSize)
+                .Take(pageSize)
                 .ToListAsync();
+
+            var auctionIds = rawAuctions.Select(a => a.Id).ToList();
+
+            var likedSet = currentUserId.HasValue && auctionIds.Count > 0
+                ? (await _context.AuctionLikes
+                    .AsNoTracking()
+                    .Where(l => l.UserId == currentUserId.Value && auctionIds.Contains(l.AuctionId))
+                    .Select(l => l.AuctionId)
+                    .ToListAsync()).ToHashSet()
+                : new HashSet<int>();
 
             var auctions = rawAuctions.Select(a => new
             {
                 id = a.Id,
                 sellerId = a.SellerId,
                 seller = a.Seller != null ? a.Seller.Name : "Seller",
+                sellerPhone = a.Seller != null ? a.Seller.PhoneNumber : string.Empty,
                 title = a.Title,
                 category = a.Category,
                 description = a.Description,
@@ -155,23 +296,96 @@ namespace Backend.Controllers
                 endTime = DateTime.SpecifyKind(a.EndTime, DateTimeKind.Utc),
                 createdAt = DateTime.SpecifyKind(a.CreatedAt, DateTimeKind.Utc),
                 suspicious = a.Suspicious,
-                bidCount = _context.Bids.Count(b => b.AuctionId == a.Id),
+                bidCount = a.BidCount,
+                viewCount = a.ViewCount,
+                likeCount = a.LikeCount,
+                likesCount = a.LikeCount,
+                isLiked = likedSet.Contains(a.Id),
                 viewerCount = LiveStreamStore.GetViewerCount(a.Id.ToString()),
-                likesCount = LiveStreamStore.GetLikes(a.Id.ToString()),
                 paymentMode = a.PaymentMode,
                 sellerUpi = a.SellerUpi,
                 sellerQrCode = a.SellerQrCode
             });
 
-            return Ok(new { auctions });
+            return Ok(new { auctions, page, pageSize });
+        }
+
+        [HttpGet("frequent")]
+        public async Task<IActionResult> GetFrequentAuctions([FromQuery] int count = 10)
+        {
+            count = Math.Clamp(count, 1, 30);
+            var topIds = await _redisCache.GetTopFrequentAuctionIdsAsync(count);
+
+            List<object> items;
+            if (topIds.Count > 0)
+            {
+                var ids = topIds.Select(x => x.AuctionId).ToList();
+                var scoreMap = topIds.ToDictionary(x => x.AuctionId, x => x.AccessCount);
+                var dbItems = await _context.Auctions
+                    .AsNoTracking()
+                    .Include(a => a.Seller)
+                    .Where(a => ids.Contains(a.Id) && (a.Status == "live" || a.Status == "ended"))
+                    .ToListAsync();
+
+                items = dbItems
+                    .OrderByDescending(a => scoreMap.GetValueOrDefault(a.Id, 0))
+                    .Select(a => (object)new
+                    {
+                        id = a.Id,
+                        title = a.Title,
+                        category = a.Category,
+                        imageUrl = a.ImageUrl,
+                        currentBid = a.CurrentBid,
+                        viewCount = a.ViewCount,
+                        likeCount = a.LikeCount,
+                        bidCount = a.BidCount,
+                        status = a.Status,
+                        seller = a.Seller?.Name ?? "Seller",
+                        accessCount = scoreMap.GetValueOrDefault(a.Id, 0)
+                    })
+                    .ToList();
+            }
+            else
+            {
+                var fallback = await _context.Auctions
+                    .AsNoTracking()
+                    .Include(a => a.Seller)
+                    .Where(a => a.Status == "live" || a.Status == "ended")
+                    .OrderByDescending(a => a.ViewCount)
+                    .ThenByDescending(a => a.BidCount)
+                    .Take(count)
+                    .Select(a => (object)new
+                    {
+                        id = a.Id,
+                        title = a.Title,
+                        category = a.Category,
+                        imageUrl = a.ImageUrl,
+                        currentBid = a.CurrentBid,
+                        viewCount = a.ViewCount,
+                        likeCount = a.LikeCount,
+                        bidCount = a.BidCount,
+                        status = a.Status,
+                        seller = a.Seller != null ? a.Seller.Name : "Seller",
+                        accessCount = a.ViewCount
+                    })
+                    .ToListAsync();
+                items = fallback;
+            }
+
+            return Ok(new
+            {
+                items,
+                cacheProvider = _redisCache.ProviderName,
+                count = items.Count
+            });
         }
 
         [HttpGet("{id}")]
         public async Task<IActionResult> GetById(int id)
         {
-            await CheckExpiredAuctions();
-
+            await _redisCache.RecordItemAccessAsync(id);
             var a = await _context.Auctions
+                .AsNoTracking()
                 .Include(x => x.Seller)
                 .FirstOrDefaultAsync(x => x.Id == id);
 
@@ -180,13 +394,23 @@ namespace Backend.Controllers
                 return NotFound(new { error = "Auction not found." });
             }
 
-            var bidCount = await _context.Bids.CountAsync(b => b.AuctionId == id);
+            var userIdStr = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            int? currentUserId = int.TryParse(userIdStr, out var uid) ? uid : null;
+            bool isAdmin = User.IsInRole("admin");
+
+            if (a.Status != "live" && a.Status != "ended" && !isAdmin && a.SellerId != currentUserId)
+            {
+                return NotFound(new { error = "Auction is pending moderation or unavailable." });
+            }
+
+            var isLiked = currentUserId.HasValue && await _context.AuctionLikes.AsNoTracking().AnyAsync(l => l.AuctionId == id && l.UserId == currentUserId.Value);
 
             return Ok(new
             {
                 id = a.Id,
                 sellerId = a.SellerId,
                 seller = a.Seller?.Name ?? "Seller",
+                sellerPhone = a.Seller?.PhoneNumber ?? string.Empty,
                 title = a.Title,
                 category = a.Category,
                 description = a.Description,
@@ -202,11 +426,131 @@ namespace Backend.Controllers
                 endTime = DateTime.SpecifyKind(a.EndTime, DateTimeKind.Utc),
                 createdAt = DateTime.SpecifyKind(a.CreatedAt, DateTimeKind.Utc),
                 suspicious = a.Suspicious,
-                bidCount,
+                bidCount = a.BidCount,
+                viewCount = a.ViewCount,
+                likeCount = a.LikeCount,
+                likesCount = a.LikeCount,
+                isLiked,
+                viewerCount = LiveStreamStore.GetViewerCount(a.Id.ToString()),
                 paymentMode = a.PaymentMode,
                 sellerUpi = a.SellerUpi,
                 sellerQrCode = a.SellerQrCode
             });
+        }
+
+        [HttpPost("{id}/view")]
+        public async Task<IActionResult> RecordView(int id, [FromQuery] string? visitorKey)
+        {
+            var exists = await _context.Auctions.AsNoTracking().AnyAsync(a => a.Id == id);
+            if (!exists)
+            {
+                return NotFound(new { error = "Auction not found." });
+            }
+
+            var userIdStr = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            int? currentUserId = int.TryParse(userIdStr, out var uid) ? uid : null;
+
+            string viewerKey;
+            if (currentUserId.HasValue)
+            {
+                viewerKey = $"user:{currentUserId.Value}";
+            }
+            else if (!string.IsNullOrWhiteSpace(visitorKey))
+            {
+                viewerKey = $"guest:{visitorKey.Trim()}";
+            }
+            else
+            {
+                var ip = HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+                viewerKey = $"ip:{ip}";
+            }
+
+            int inserted = await _context.Database.ExecuteSqlInterpolatedAsync(
+                $"INSERT IGNORE INTO AuctionViews (AuctionId, UserId, ViewerKey, CreatedAt) VALUES ({id}, {currentUserId}, {viewerKey}, {DateTime.UtcNow})");
+
+            if (inserted > 0)
+            {
+                await _context.Database.ExecuteSqlInterpolatedAsync(
+                    $"UPDATE Auctions SET ViewCount = ViewCount + 1 WHERE Id = {id}");
+                _cache.Remove("platform_stats");
+            }
+
+            var counts = await _context.Auctions
+                .AsNoTracking()
+                .Where(a => a.Id == id)
+                .Select(a => new { a.ViewCount, a.LikeCount })
+                .FirstOrDefaultAsync();
+
+            int viewCount = counts?.ViewCount ?? 0;
+            int likeCount = counts?.LikeCount ?? 0;
+
+            if (inserted > 0)
+            {
+                await _hubContext.Clients.All.SendAsync("AuctionEngagementUpdated", new
+                {
+                    auctionId = id,
+                    viewCount,
+                    likeCount,
+                    viewerCount = LiveStreamStore.GetViewerCount(id.ToString())
+                });
+            }
+
+            return Ok(new { auctionId = id, viewCount });
+        }
+
+        [Authorize]
+        [HttpPost("{id}/like")]
+        public async Task<IActionResult> ToggleLike(int id)
+        {
+            var userIdStr = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            if (!int.TryParse(userIdStr, out int userId))
+            {
+                return Unauthorized(new { error = "Not authorized." });
+            }
+
+            await using var tx = await _context.Database.BeginTransactionAsync();
+            var auction = await _context.Auctions
+                .FromSqlInterpolated($"SELECT * FROM Auctions WHERE Id = {id} FOR UPDATE")
+                .FirstOrDefaultAsync();
+
+            if (auction == null)
+            {
+                await tx.RollbackAsync();
+                return NotFound(new { error = "Auction not found." });
+            }
+
+            int deleted = await _context.Database.ExecuteSqlInterpolatedAsync(
+                $"DELETE FROM AuctionLikes WHERE AuctionId = {id} AND UserId = {userId}");
+
+            bool isLiked;
+            if (deleted > 0)
+            {
+                auction.LikeCount = Math.Max(0, auction.LikeCount - 1);
+                isLiked = false;
+            }
+            else
+            {
+                await _context.Database.ExecuteSqlInterpolatedAsync(
+                    $"INSERT IGNORE INTO AuctionLikes (AuctionId, UserId, CreatedAt) VALUES ({id}, {userId}, {DateTime.UtcNow})");
+                auction.LikeCount += 1;
+                isLiked = true;
+            }
+
+            await _context.SaveChangesAsync();
+            await tx.CommitAsync();
+            _cache.Remove("platform_stats");
+
+            await _hubContext.Clients.All.SendAsync("AuctionEngagementUpdated", new
+            {
+                auctionId = id,
+                viewCount = auction.ViewCount,
+                likeCount = auction.LikeCount,
+                viewerCount = LiveStreamStore.GetViewerCount(id.ToString())
+            });
+            await _hubContext.Clients.Group($"Auction_{id}").SendAsync("LikeCountUpdated", new { auctionId = id, likes = auction.LikeCount });
+            await _hubContext.Clients.Group($"room_{id}").SendAsync("LiveLikeCountUpdated", new { auctionId = id.ToString(), likes = auction.LikeCount });
+
+            return Ok(new { auctionId = id, likeCount = auction.LikeCount, isLiked });
         }
 
         [Authorize]
@@ -290,13 +634,41 @@ namespace Backend.Controllers
             _context.Auctions.Add(auction);
             await _context.SaveChangesAsync();
 
-            // Broadcast to admin or clients that a listing was created with rich details
-            await _hubContext.Clients.All.SendAsync("AuctionCreated", new 
-            { 
-                id = auction.Id, 
-                title = auction.Title, 
-                category = auction.Category, 
-                seller = User.FindFirst(System.Security.Claims.ClaimTypes.Name)?.Value ?? "Seller" 
+            var sellerUser = await _context.Users.FindAsync(userId);
+            var sellerName = sellerUser?.Name ?? User.FindFirst(ClaimTypes.Name)?.Value ?? "Seller";
+
+            // eBay-style secure workflow: DO NOT notify regular buyers until Admin approves.
+            // Notify only Admins (for moderation) and confirm to Seller.
+            var admins = await _context.Users.AsNoTracking().Where(u => u.Role == "admin").Take(20).ToListAsync();
+            foreach (var admin in admins)
+            {
+                var adminNotif = new Notification
+                {
+                    UserId = admin.Id,
+                    Type = "moderation",
+                    Title = suspicious ? $"⚠️ Suspicious Listing Pending: {auction.Title}" : $"📋 New Listing Awaiting Approval: {auction.Title}",
+                    Message = $"{sellerName} submitted '{auction.Title}' ({auction.Category}) for moderation review.",
+                    ActionUrl = "admin",
+                    CreatedAt = DateTime.UtcNow
+                };
+                _context.Notifications.Add(adminNotif);
+            }
+            await _context.SaveChangesAsync();
+
+            await _hubContext.Clients.Group("Role_admin").SendAsync("AdminPendingListing", new
+            {
+                id = auction.Id,
+                title = auction.Title,
+                category = auction.Category,
+                seller = sellerName,
+                suspicious = auction.Suspicious
+            });
+
+            await _hubContext.Clients.Group($"User_{userId}").SendAsync("ListingSubmitted", new
+            {
+                id = auction.Id,
+                title = auction.Title,
+                status = auction.Status
             });
 
             return Ok(new { message = "Listing uploaded! Waiting for admin approval.", id = auction.Id });
@@ -360,6 +732,7 @@ namespace Backend.Controllers
         }
 
         [Authorize]
+        [EnableRateLimiting("bid")]
         [HttpPost("{id}/bid")]
         public async Task<IActionResult> PlaceBid(int id, [FromBody] BidRequest request)
         {
@@ -369,16 +742,24 @@ namespace Backend.Controllers
                 return Unauthorized(new { error = "Not authorized." });
             }
 
-            await CheckExpiredAuctions();
+            var bidder = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == userId);
+            var bidderName = bidder?.Name ?? "Bidder";
 
-            var auction = await _context.Auctions.FindAsync(id);
+            // Acquire InnoDB row-level exclusive lock on this auction so concurrent bids are 100% serialized & exact
+            await using var tx = await _context.Database.BeginTransactionAsync();
+            var auction = await _context.Auctions
+                .FromSqlInterpolated($"SELECT * FROM Auctions WHERE Id = {id} FOR UPDATE")
+                .FirstOrDefaultAsync();
+
             if (auction == null)
             {
+                await tx.RollbackAsync();
                 return NotFound(new { error = "Auction not found." });
             }
 
             if (auction.Status != "live")
             {
+                await tx.RollbackAsync();
                 return BadRequest(new { error = $"This auction is not live. Current status: {auction.Status}" });
             }
 
@@ -386,12 +767,15 @@ namespace Backend.Controllers
             {
                 auction.Status = "ended";
                 await _context.SaveChangesAsync();
+                await tx.CommitAsync();
+                _cache.Remove("platform_stats");
                 await _hubContext.Clients.All.SendAsync("AdminAction", new { auctionId = auction.Id, status = "ended" });
                 return BadRequest(new { error = "Bidding time has ended for this item." });
             }
 
             if (auction.SellerId == userId)
             {
+                await tx.RollbackAsync();
                 return BadRequest(new { error = "You cannot place a bid on your own listing." });
             }
 
@@ -409,33 +793,31 @@ namespace Backend.Controllers
 
                     if (uniqueBidders.Count >= maxBidders && !uniqueBidders.Contains(userId))
                     {
+                        await tx.RollbackAsync();
                         return BadRequest(new { error = $"This auction has reached its limit of {maxBidders} unique bidders." });
                     }
                 }
             }
 
-            // Calculate minimum allowed bid
-            var bidsCount = await _context.Bids.CountAsync(b => b.AuctionId == id);
-            decimal minBid = auction.StartPrice;
-            if (bidsCount > 0)
-            {
-                minBid = auction.CurrentBid + auction.MinIncrement;
-            }
-            else
-            {
-                // First bid can be at least StartPrice
-                minBid = auction.StartPrice;
-            }
+            // Calculate minimum allowed bid directly from locked auction row
+            decimal minBid = auction.BidCount > 0
+                ? auction.CurrentBid + auction.MinIncrement
+                : auction.StartPrice;
 
             if (request.Amount < minBid)
             {
+                await tx.RollbackAsync();
                 return BadRequest(new { error = $"Minimum bid allowed is {minBid} INR." });
             }
 
-            var bidder = await _context.Users.FindAsync(userId);
-            var bidderName = bidder?.Name ?? "Bidder";
+            // Capture previous highest bidder for eBay-style outbid notification
+            var previousHighestBid = await _context.Bids
+                .AsNoTracking()
+                .Where(b => b.AuctionId == id)
+                .OrderByDescending(b => b.Amount)
+                .ThenByDescending(b => b.CreatedAt)
+                .FirstOrDefaultAsync();
 
-            // Save the bid
             var bid = new Bid
             {
                 AuctionId = id,
@@ -445,18 +827,73 @@ namespace Backend.Controllers
             };
 
             auction.CurrentBid = request.Amount;
+            auction.BidCount += 1;
             _context.Bids.Add(bid);
-            await _context.SaveChangesAsync();
 
-            // Broadcast real-time bid event
+            var sellerBidNotif = new Notification
+            {
+                UserId = auction.SellerId,
+                Type = "bid",
+                Title = $"🔨 New Bid on {auction.Title}",
+                Message = $"{bidderName} placed a bid of {request.Amount:N0} INR on your listing '{auction.Title}'.",
+                ActionUrl = "bidder",
+                CreatedAt = DateTime.UtcNow
+            };
+            _context.Notifications.Add(sellerBidNotif);
+
+            Notification? outbidNotif = null;
+            if (previousHighestBid != null && previousHighestBid.BidderId != userId)
+            {
+                outbidNotif = new Notification
+                {
+                    UserId = previousHighestBid.BidderId,
+                    Type = "outbid",
+                    Title = $"⚡ You Were Outbid: {auction.Title}",
+                    Message = $"{bidderName} outbid you on '{auction.Title}' with {request.Amount:N0} INR. Bid again before it closes!",
+                    ActionUrl = "bidder",
+                    CreatedAt = DateTime.UtcNow
+                };
+                _context.Notifications.Add(outbidNotif);
+            }
+
+            await _context.SaveChangesAsync();
+            await tx.CommitAsync();
+            _cache.Remove("platform_stats");
+
+            await _hubContext.Clients.Group($"User_{auction.SellerId}").SendAsync("ReceiveNotification", new
+            {
+                id = sellerBidNotif.Id,
+                type = sellerBidNotif.Type,
+                title = sellerBidNotif.Title,
+                message = sellerBidNotif.Message,
+                actionUrl = sellerBidNotif.ActionUrl,
+                auctionId = id,
+                createdAt = sellerBidNotif.CreatedAt
+            });
+
+            if (outbidNotif != null && previousHighestBid != null)
+            {
+                await _hubContext.Clients.Group($"User_{previousHighestBid.BidderId}").SendAsync("ReceiveNotification", new
+                {
+                    id = outbidNotif.Id,
+                    type = outbidNotif.Type,
+                    title = outbidNotif.Title,
+                    message = outbidNotif.Message,
+                    actionUrl = outbidNotif.ActionUrl,
+                    auctionId = id,
+                    createdAt = outbidNotif.CreatedAt
+                });
+            }
+
             await _hubContext.Clients.All.SendAsync("ReceiveBid", new
             {
                 auctionId = id,
                 amount = request.Amount,
-                bidder = bidderName
+                bidder = bidderName,
+                bidCount = auction.BidCount
             });
 
-            return Ok(new { message = "Bid placed successfully!", amount = request.Amount, bidder = bidderName });
+            return Ok(new { message = "Bid placed successfully!", amount = request.Amount, bidder = bidderName, bidCount = auction.BidCount });
         }
 
         [HttpGet("{id}/bids")]
@@ -918,7 +1355,59 @@ namespace Backend.Controllers
                 reply = TranslateToHindi(reply);
             }
 
-            return Ok(new { reply, action, searchQuery });
+            // Try LangChain + LangGraph + LangSmith AI microservice first, then direct LLM, then rule engine fallback
+            string poweredBy = "rule-engine-fallback";
+            List<string>? traceSteps = null;
+            bool langsmithTracing = false;
+            string? intent = null;
+
+            var sampleItems = liveAuctions.Take(8)
+                .Select(a => $"- {a.Title} ({a.Category}): currentBid=INR {a.CurrentBid:N0}, bids={a.BidCount}, status={a.Status}");
+            var liveContext =
+                $"LiveAuctions={liveAuctions.Count}, TotalAuctions={totalAuctions}, TotalBids={totalBidsCount}, " +
+                $"HighestBidOverall=INR {maxBidOverall:N0}, HighestBidYesterday=INR {maxBidYesterday:N0}, " +
+                $"TopCategory={popularCategory} ({popularCategoryCount} items), Language={targetLang}\n" +
+                (sampleItems.Any() ? string.Join("\n", sampleItems) : "No live auctions currently listed.");
+
+            if (_llmService.IsAiServiceEnabled)
+            {
+                var graphReply = await _llmService.GenerateViaLangGraphServiceAsync(
+                    request.Query, targetLang, liveContext, reply, HttpContext.RequestAborted);
+                if (graphReply != null && !string.IsNullOrWhiteSpace(graphReply.Text))
+                {
+                    reply = graphReply.Text;
+                    poweredBy = graphReply.PoweredBy;
+                    traceSteps = graphReply.TraceSteps;
+                    langsmithTracing = graphReply.LangSmithTracing;
+                    intent = graphReply.Intent;
+                    if (string.IsNullOrWhiteSpace(action) && !string.IsNullOrWhiteSpace(graphReply.Action))
+                        action = graphReply.Action;
+                    if (string.IsNullOrWhiteSpace(searchQuery) && !string.IsNullOrWhiteSpace(graphReply.SearchQuery))
+                        searchQuery = graphReply.SearchQuery;
+                }
+            }
+
+            if (poweredBy == "rule-engine-fallback" && _llmService.IsEnabled)
+            {
+                var llmReply = await _llmService.GenerateAsync(request.Query, liveContext, HttpContext.RequestAborted);
+                if (llmReply != null && !string.IsNullOrWhiteSpace(llmReply.Text))
+                {
+                    reply = llmReply.Text;
+                    poweredBy = llmReply.PoweredBy;
+                }
+            }
+
+            return Ok(new
+            {
+                reply,
+                action,
+                searchQuery,
+                intent,
+                poweredBy,
+                traceSteps,
+                langsmithTracing,
+                cacheProvider = _redisCache.ProviderName
+            });
         }
 
         private string TranslateToTamil(string reply)

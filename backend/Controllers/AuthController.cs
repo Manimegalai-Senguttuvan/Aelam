@@ -1,6 +1,9 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.IdentityModel.Tokens;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
@@ -20,13 +23,15 @@ namespace Backend.Controllers
         private readonly IConfiguration _configuration;
         private readonly PasswordHasher<User> _passwordHasher;
         private readonly SmtpService _smtpService;
+        private readonly IMemoryCache _cache;
 
-        public AuthController(AelamDbContext context, IConfiguration configuration, SmtpService smtpService)
+        public AuthController(AelamDbContext context, IConfiguration configuration, SmtpService smtpService, IMemoryCache cache)
         {
             _context = context;
             _configuration = configuration;
             _passwordHasher = new PasswordHasher<User>();
             _smtpService = smtpService;
+            _cache = cache;
         }
 
         public class RegisterRequest
@@ -66,6 +71,7 @@ namespace Backend.Controllers
             public string Email { get; set; } = string.Empty;
         }
 
+        [EnableRateLimiting("auth")]
         [HttpPost("register")]
         public async Task<IActionResult> Register([FromBody] RegisterRequest request)
         {
@@ -124,7 +130,9 @@ namespace Backend.Controllers
 
             return Ok(new
             {
-                message = "Registration successful! An OTP code has been sent to your email. Please verify to activate your account.",
+                message = emailSent
+                    ? "Registration successful! An OTP code has been sent to your email. Please verify to activate your account."
+                    : "Registration successful, but email delivery failed. Check backend/dev-mailbox.txt for your OTP code.",
                 email = emailLower,
                 emailSentViaSmtp = emailSent
             });
@@ -157,10 +165,12 @@ namespace Backend.Controllers
             }
 
             await _context.SaveChangesAsync();
+            _cache.Remove("platform_stats");
 
             return Ok(new { message = "Email verified successfully! You can now log in." });
         }
 
+        [EnableRateLimiting("auth")]
         [HttpPost("resend-otp")]
         public async Task<IActionResult> ResendOtp([FromBody] ResendOtpRequest request)
         {
@@ -199,12 +209,15 @@ namespace Backend.Controllers
 
             return Ok(new
             {
-                message = "A new verification OTP has been sent.",
+                message = emailSent
+                    ? "A new verification OTP has been sent."
+                    : "New OTP generated, but email delivery failed. Check backend/dev-mailbox.txt for your OTP code.",
                 email = emailLower,
                 emailSentViaSmtp = emailSent
             });
         }
 
+        [EnableRateLimiting("auth")]
         [HttpPost("login")]
         public async Task<IActionResult> Login([FromBody] LoginRequest request)
         {
@@ -235,9 +248,16 @@ namespace Backend.Controllers
                 };
                 _context.OtpCodes.Add(otpRecord);
                 await _context.SaveChangesAsync();
-                await _smtpService.SendOtpEmailAsync(emailLower, otpCode);
+                var emailSent = await _smtpService.SendOtpEmailAsync(emailLower, otpCode);
 
-                return BadRequest(new { error = "Your account is not verified yet. A new verification OTP has been sent to your email.", unverified = true });
+                return BadRequest(new
+                {
+                    error = emailSent
+                        ? "Your account is not verified yet. A new verification OTP has been sent to your email."
+                        : "Your account is not verified yet. Email delivery failed—check backend/dev-mailbox.txt for your OTP.",
+                    unverified = true,
+                    emailSentViaSmtp = emailSent
+                });
             }
 
             var token = GenerateJwtToken(user);
@@ -256,6 +276,7 @@ namespace Backend.Controllers
             });
         }
 
+        [EnableRateLimiting("auth")]
         [HttpPost("forgot-password")]
         public async Task<IActionResult> ForgotPassword([FromBody] ForgotPasswordRequest request)
         {
@@ -484,6 +505,114 @@ namespace Backend.Controllers
                     role = user.Role
                 }
             });
+        }
+
+        public class DeactivateAccountRequest
+        {
+            public string Password { get; set; } = string.Empty;
+        }
+
+        [Authorize]
+        [HttpPost("deactivate-account")]
+        public async Task<IActionResult> DeactivateAccount([FromBody] DeactivateAccountRequest request)
+        {
+            var userIdString = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            if (string.IsNullOrEmpty(userIdString) || !int.TryParse(userIdString, out int userId))
+            {
+                return Unauthorized(new { error = "Not authorized." });
+            }
+
+            if (string.IsNullOrWhiteSpace(request?.Password))
+            {
+                return BadRequest(new { error = "Password is required to confirm account deletion." });
+            }
+
+            var user = await _context.Users.FindAsync(userId);
+            if (user == null)
+            {
+                return NotFound(new { error = "User not found." });
+            }
+
+            if (string.Equals(user.Role, "admin", StringComparison.OrdinalIgnoreCase))
+            {
+                return BadRequest(new { error = "Admin accounts cannot be self-deleted from Settings." });
+            }
+
+            var verificationResult = _passwordHasher.VerifyHashedPassword(user, user.PasswordHash, request.Password);
+            if (verificationResult == PasswordVerificationResult.Failed)
+            {
+                return BadRequest(new { error = "Incorrect password. Account deletion cancelled." });
+            }
+
+            var userEmail = user.Email;
+
+            await using var tx = await _context.Database.BeginTransactionAsync();
+            try
+            {
+                // Execute parameterized deletes in FK-safe order covering every table in aelam_db
+                var conn = _context.Database.GetDbConnection();
+                async Task ExecDeleteAsync(string sql, params (string name, object value)[] parameters)
+                {
+                    await using var cmd = conn.CreateCommand();
+                    cmd.Transaction = tx.GetDbTransaction();
+                    cmd.CommandText = sql;
+                    foreach (var (name, value) in parameters)
+                    {
+                        var p = cmd.CreateParameter();
+                        p.ParameterName = name;
+                        p.Value = value;
+                        cmd.Parameters.Add(p);
+                    }
+                    await cmd.ExecuteNonQueryAsync();
+                }
+
+                // 1) Delete records tied to auctions owned by this user
+                await ExecDeleteAsync("DELETE FROM `auctionlikes` WHERE `AuctionId` IN (SELECT `Id` FROM `auctions` WHERE `SellerId` = @uid)", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `auctionviews` WHERE `AuctionId` IN (SELECT `Id` FROM `auctions` WHERE `SellerId` = @uid)", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `autobids` WHERE `AuctionId` IN (SELECT `Id` FROM `auctions` WHERE `SellerId` = @uid)", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `bids` WHERE `AuctionId` IN (SELECT `Id` FROM `auctions` WHERE `SellerId` = @uid)", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `livecomments` WHERE `AuctionId` IN (SELECT `Id` FROM `auctions` WHERE `SellerId` = @uid)", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `orders` WHERE `AuctionId` IN (SELECT `Id` FROM `auctions` WHERE `SellerId` = @uid)", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `reelcomments` WHERE `ReelId` IN (SELECT `Id` FROM `reels` WHERE `SellerId` = @uid OR `AuctionId` IN (SELECT `Id` FROM `auctions` WHERE `SellerId` = @uid))", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `reellikes` WHERE `ReelId` IN (SELECT `Id` FROM `reels` WHERE `SellerId` = @uid OR `AuctionId` IN (SELECT `Id` FROM `auctions` WHERE `SellerId` = @uid))", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `reels` WHERE `SellerId` = @uid OR `AuctionId` IN (SELECT `Id` FROM `auctions` WHERE `SellerId` = @uid)", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `reviews` WHERE `AuctionId` IN (SELECT `Id` FROM `auctions` WHERE `SellerId` = @uid)", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `chatmessages` WHERE `AuctionId` IN (SELECT `Id` FROM `auctions` WHERE `SellerId` = @uid)", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `transactions` WHERE `AuctionId` IN (SELECT `Id` FROM `auctions` WHERE `SellerId` = @uid)", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `wishlistitems` WHERE `AuctionId` IN (SELECT `Id` FROM `auctions` WHERE `SellerId` = @uid)", ("@uid", userId));
+
+                // 2) Delete all records directly referencing the user
+                await ExecDeleteAsync("DELETE FROM `auctionlikes` WHERE `UserId` = @uid", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `auctionviews` WHERE `UserId` = @uid", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `autobids` WHERE `BidderId` = @uid", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `bids` WHERE `BidderId` = @uid", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `chatmessages` WHERE `SenderId` = @uid OR `ReceiverId` = @uid", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `follows` WHERE `FollowerId` = @uid OR `FollowingId` = @uid", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `livecomments` WHERE `SenderId` = @uid", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `notifications` WHERE `UserId` = @uid", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `orders` WHERE `BuyerId` = @uid", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `reelcomments` WHERE `UserId` = @uid", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `reellikes` WHERE `UserId` = @uid", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `reviews` WHERE `ReviewerId` = @uid OR `SellerId` = @uid", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `transactions` WHERE `BuyerId` = @uid OR `SellerId` = @uid", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `wishlistitems` WHERE `UserId` = @uid", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `passwordchangelogs` WHERE `UserId` = @uid", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `otpcodes` WHERE `Email` = @email", ("@email", userEmail));
+                await ExecDeleteAsync("DELETE FROM `auctions` WHERE `SellerId` = @uid", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `userprofiles` WHERE `UserId` = @uid", ("@uid", userId));
+                await ExecDeleteAsync("DELETE FROM `users` WHERE `Id` = @uid", ("@uid", userId));
+
+                await tx.CommitAsync();
+                _cache.Remove("platform_stats");
+
+                return Ok(new { message = "Your account and all associated data have been permanently deleted." });
+            }
+            catch (Exception ex)
+            {
+                await tx.RollbackAsync();
+                Console.WriteLine($"Error deactivating account {userId}: {ex}");
+                return StatusCode(500, new { error = $"Failed to delete account data: {ex.Message}" });
+            }
         }
     }
 }

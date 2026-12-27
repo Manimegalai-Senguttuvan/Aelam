@@ -6,7 +6,7 @@ namespace Backend.Models
     public class ChatMessage
     {
         public int Id { get; set; }
-        public int AuctionId { get; set; }
+        public int? AuctionId { get; set; }
         
         [JsonIgnore]
         public Auction? Auction { get; set; }

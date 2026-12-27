@@ -1,50 +1,124 @@
 using Microsoft.AspNetCore.SignalR;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Backend.Data;
 using System.Collections.Concurrent;
 using System.Threading.Tasks;
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Security.Claims;
 
 namespace Backend.Hubs
 {
     public class LiveStreamHub : Hub
     {
-        // Maps auctionId -> streamerId connectionId
         private static readonly ConcurrentDictionary<string, string> _streamers = new();
+        private readonly IServiceScopeFactory _scopeFactory;
+        private readonly IHubContext<ChatHub> _chatHub;
 
-        // Unique 1-like-per-user action for live telecasts
+        public LiveStreamHub(IServiceScopeFactory scopeFactory, IHubContext<ChatHub> chatHub)
+        {
+            _scopeFactory = scopeFactory;
+            _chatHub = chatHub;
+        }
+
+        // Atomic 1-like-per-user action for live telecasts
         public async Task AddLiveLike(string auctionId)
         {
-            var userId = Context.User?.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value ?? Context.ConnectionId;
-            int totalLikes = LiveStreamStore.AddLike(auctionId, userId);
+            var userIdStr = Context.User?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            int totalLikes = 0;
+
+            if (int.TryParse(auctionId, out int aId) && int.TryParse(userIdStr, out int uid))
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<AelamDbContext>();
+                int inserted = await db.Database.ExecuteSqlInterpolatedAsync(
+                    $"INSERT IGNORE INTO AuctionLikes (AuctionId, UserId, CreatedAt) VALUES ({aId}, {uid}, {DateTime.UtcNow})");
+                if (inserted > 0)
+                {
+                    await db.Database.ExecuteSqlInterpolatedAsync(
+                        $"UPDATE Auctions SET LikeCount = LikeCount + 1 WHERE Id = {aId}");
+                }
+                var counts = await db.Auctions
+                    .AsNoTracking()
+                    .Where(a => a.Id == aId)
+                    .Select(a => new { a.LikeCount, a.ViewCount })
+                    .FirstOrDefaultAsync();
+                if (counts != null)
+                {
+                    totalLikes = counts.LikeCount;
+                    await _chatHub.Clients.All.SendAsync("AuctionEngagementUpdated", new { auctionId = aId, likeCount = totalLikes, viewCount = counts.ViewCount });
+                }
+            }
+            else
+            {
+                totalLikes = LiveStreamStore.AddLike(auctionId, Context.ConnectionId);
+            }
 
             await Clients.Group($"room_{auctionId}").SendAsync("LiveLikeCountUpdated", new { auctionId, likes = totalLikes });
             await Clients.Group($"room_{auctionId}").SendAsync("LikeCountUpdated", new { auctionId, likes = totalLikes });
         }
 
-        // Viewer joins a room
+        // Viewer joins a room with atomic unique view increment
         public async Task JoinRoom(string auctionId)
         {
             await Groups.AddToGroupAsync(Context.ConnectionId, $"room_{auctionId}");
             await Groups.AddToGroupAsync(Context.ConnectionId, $"Auction_{auctionId}");
-            
-            // Track viewer uniquely by ConnectionId
-            int count = LiveStreamStore.AddViewer(auctionId, Context.ConnectionId);
 
-            // Send initial counts & comments to joining caller
-            int currentLikes = LiveStreamStore.GetLikes(auctionId);
+            int count = LiveStreamStore.AddViewer(auctionId, Context.ConnectionId);
+            int currentLikes = 0;
+            int totalViews = 0;
+
+            if (int.TryParse(auctionId, out int aId))
+            {
+                try
+                {
+                    using var scope = _scopeFactory.CreateScope();
+                    var db = scope.ServiceProvider.GetRequiredService<AelamDbContext>();
+                    var userIdStr = Context.User?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+                    int? parsedUserId = int.TryParse(userIdStr, out var uid) ? uid : null;
+                    string viewerKey = parsedUserId.HasValue
+                        ? $"user:{parsedUserId.Value}"
+                        : $"conn:{Context.ConnectionId}";
+
+                    int inserted = await db.Database.ExecuteSqlInterpolatedAsync(
+                        $"INSERT IGNORE INTO AuctionViews (AuctionId, UserId, ViewerKey, CreatedAt) VALUES ({aId}, {parsedUserId}, {viewerKey}, {DateTime.UtcNow})");
+                    if (inserted > 0)
+                    {
+                        await db.Database.ExecuteSqlInterpolatedAsync(
+                            $"UPDATE Auctions SET ViewCount = ViewCount + 1 WHERE Id = {aId}");
+                    }
+
+                    var counts = await db.Auctions
+                        .AsNoTracking()
+                        .Where(a => a.Id == aId)
+                        .Select(a => new { a.ViewCount, a.LikeCount })
+                        .FirstOrDefaultAsync();
+                    if (counts != null)
+                    {
+                        totalViews = counts.ViewCount;
+                        currentLikes = counts.LikeCount;
+                        await _chatHub.Clients.All.SendAsync("AuctionEngagementUpdated", new { auctionId = aId, viewerCount = count, viewCount = totalViews, likeCount = currentLikes });
+                    }
+                }
+                catch
+                {
+                    currentLikes = LiveStreamStore.GetLikes(auctionId);
+                }
+            }
+
             await Clients.Caller.SendAsync("LiveLikeCountUpdated", new { auctionId, likes = currentLikes });
             await Clients.Caller.SendAsync("LikeCountUpdated", new { auctionId, likes = currentLikes });
 
             List<object> history = LiveStreamStore.GetCommentHistory(auctionId);
             await Clients.Caller.SendAsync("CommentHistory", new { auctionId, comments = history });
 
-            // Notify the streamer to send WebRTC offer to this new viewer if active
             if (_streamers.TryGetValue(auctionId, out var streamerId))
             {
                 await Clients.Client(streamerId).SendAsync("ViewerJoined", Context.ConnectionId, auctionId);
             }
 
-            // Broadcast updated viewer count to group
             await Clients.Group($"room_{auctionId}").SendAsync("ViewerCount", count);
             await Clients.Group($"room_{auctionId}").SendAsync("ViewerCountUpdated", new { auctionId, viewerCount = count });
         }
@@ -56,9 +130,12 @@ namespace Backend.Hubs
             int count = LiveStreamStore.RemoveViewer(auctionId, Context.ConnectionId);
             await Clients.Group($"room_{auctionId}").SendAsync("ViewerCount", count);
             await Clients.Group($"room_{auctionId}").SendAsync("ViewerCountUpdated", new { auctionId, viewerCount = count });
+            if (int.TryParse(auctionId, out int aId))
+            {
+                await _chatHub.Clients.All.SendAsync("AuctionEngagementUpdated", new { auctionId = aId, viewerCount = count });
+            }
         }
 
-        // Streamer starts broadcasting
         public async Task StartStream(string auctionId)
         {
             _streamers[auctionId] = Context.ConnectionId;
@@ -66,25 +143,21 @@ namespace Backend.Hubs
             await Groups.AddToGroupAsync(Context.ConnectionId, $"Auction_{auctionId}");
         }
 
-        // Streamer sends WebRTC offer to a specific viewer
         public async Task SendOffer(string viewerConnectionId, string sdpOffer, string auctionId)
         {
             await Clients.Client(viewerConnectionId).SendAsync("ReceiveOffer", sdpOffer, Context.ConnectionId, auctionId);
         }
 
-        // Viewer sends WebRTC answer back to the streamer
         public async Task SendAnswer(string streamerConnectionId, string sdpAnswer)
         {
             await Clients.Client(streamerConnectionId).SendAsync("ReceiveAnswer", sdpAnswer, Context.ConnectionId);
         }
 
-        // Exchange ICE candidates
         public async Task SendIceCandidate(string targetConnectionId, string candidate, string sdpMid, int sdpMLineIndex)
         {
             await Clients.Client(targetConnectionId).SendAsync("ReceiveIceCandidate", candidate, sdpMid, sdpMLineIndex, Context.ConnectionId);
         }
 
-        // SignalR video frame broadcast fallback
         public async Task BroadcastStreamFrame(string auctionId, string frameData)
         {
             var payload = new { auctionId, frameData };
@@ -92,17 +165,14 @@ namespace Backend.Hubs
             await Clients.Group($"Auction_{auctionId}").SendAsync("ReceiveStreamFrame", payload);
         }
 
-        // SignalR audio chunk broadcast fallback
         public async Task BroadcastAudioChunk(string auctionId, string audioData)
         {
             await Clients.OthersInGroup($"room_{auctionId}").SendAsync("ReceiveAudioChunk", new { auctionId, audioData });
             await Clients.OthersInGroup($"Auction_{auctionId}").SendAsync("ReceiveAudioChunk", new { auctionId, audioData });
         }
 
-        // Handle disconnection
         public override async Task OnDisconnectedAsync(Exception? exception)
         {
-            // Remove from streamers if was streaming
             foreach (var kv in _streamers)
             {
                 if (kv.Value == Context.ConnectionId)
@@ -112,12 +182,15 @@ namespace Backend.Hubs
                 }
             }
 
-            // Remove from viewers
             var leftRooms = LiveStreamStore.RemoveConnectionFromAllRooms(Context.ConnectionId);
             foreach (var item in leftRooms)
             {
                 await Clients.Group($"room_{item.Key}").SendAsync("ViewerCount", item.Value);
                 await Clients.Group($"room_{item.Key}").SendAsync("ViewerCountUpdated", new { auctionId = item.Key, viewerCount = item.Value });
+                if (int.TryParse(item.Key, out int aId))
+                {
+                    await _chatHub.Clients.All.SendAsync("AuctionEngagementUpdated", new { auctionId = aId, viewerCount = item.Value });
+                }
             }
 
             await base.OnDisconnectedAsync(exception);
